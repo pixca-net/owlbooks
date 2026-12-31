@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Privacy Policy — OwlBooks</title>
+    <title>Privacy Policy | OwlBooks</title>
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
     <style>
       :root {
@@ -68,9 +68,8 @@
       <p class="meta">Effective Date: December 31, 2026 · OwlBooks (<code>https://owlbooks.pages.dev</code>)</p>
 
       <p>
-        OwlBooks is a client-side PDF reader, reading tracker, and in-browser neural Read Aloud web app.
-        Your privacy is built into the architecture: OwlBooks has <strong>no backend database or server</strong>
-        and never collects, stores, or sells your personal data or PDF files.
+        OwlBooks runs in your browser with <strong>no backend server or database</strong>.
+        It does not collect, store, or sell your personal data or PDF files.
       </p>
 
       <h2>1. Google Account &amp; Google Drive Data Accessed</h2>
@@ -83,7 +82,7 @@
         <li>
           <strong>Google Drive File Access (<code>https://www.googleapis.com/auth/drive.file</code>):</strong>
           Used solely to create and manage an <code>OwlBooks/</code> folder in your own Google Drive
-          containing your <code>library.json</code> (books list, current page, bookmarks, notes, and reading sessions)
+          containing your reading progress (book list, current page, bookmarks, notes, and reading sessions)
           and the PDF files you explicitly upload. OwlBooks cannot view or access any other files in your Google Drive.
         </li>
       </ul>
@@ -98,7 +97,9 @@
         <li>
           <strong>Local Browser Cache:</strong> PDFs and extracted cover thumbnails may be cached temporarily in your
           browser's IndexedDB for fast rendering, and the Drive cache is cleared when you click <strong>Sign out</strong>.
-          You can use OwlBooks without signing in using <code>localStorage</code> and IndexedDB; local library metadata is cleared from <code>localStorage</code> after it syncs successfully to Google Drive.
+          If you use OwlBooks without signing in, your PDFs and reading progress stay in your browser.
+          If you link Google Drive, they sync to your <code>OwlBooks/</code> folder. Once the sync succeeds,
+          OwlBooks clears your local reading progress from browser storage.
         </li>
         <li>
           <strong>On-Device Read Aloud:</strong> Neural voice synthesis (Piper VITS ONNX/WASM) runs entirely inside

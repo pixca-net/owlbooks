@@ -523,7 +523,7 @@ export async function loadDriveLibrary(token: string): Promise<DriveLibraryHandl
   }
 
   const dlRes = await driveFetch(token, `${DRIVE_API}/files/${encodeURIComponent(fileId)}?alt=media`);
-  if (!dlRes.ok) throw new Error(`Could not download library.json (${dlRes.status})`);
+  if (!dlRes.ok) throw new Error(`Could not load your reading progress (${dlRes.status})`);
   const json = await dlRes.json().catch(() => null);
   return { folderId, libraryFileId: fileId, data: normalizeLibrary(json) };
 }
@@ -568,7 +568,7 @@ export async function saveDriveLibrary(
     headers: { "Content-Type": `multipart/related; boundary=${boundary}` },
     body,
   });
-  if (!res.ok) throw new Error(`Could not save library.json (${res.status})`);
+  if (!res.ok) throw new Error(`Could not save your reading progress (${res.status})`);
   const saved = (await res.json()) as { id: string };
   return saved.id;
 }

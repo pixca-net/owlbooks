@@ -65,6 +65,7 @@ type ShelfView = "covers" | "spines";
 type InstallEvent = Event & { prompt(): Promise<void>; userChoice: Promise<{ outcome: string }> };
 
 const GOAL_STORAGE_KEY = "owlbooks-daily-goal-min";
+const LOCAL_MODE_KEY = "owlbooks-local-mode";
 const SPINE_PALETTE = [
   "#7a1f24",
   "#1a4d3e",
@@ -75,6 +76,10 @@ const SPINE_PALETTE = [
   "#4c2444",
   "#28221d",
 ] as const;
+
+function hasLocalProgress(library: LibraryData): boolean {
+  return library.books.length > 0 || library.bookmarks.length > 0 || library.sessions.length > 0;
+}
 
 function pickBookColor(seed: string): string {
   let h = 0;
@@ -147,6 +152,10 @@ function BooksApp() {
   const [libraryFileId, setLibraryFileId] = useState<string | null>(null);
 
   const [localLibrary] = useState(() => loadLocalLibrary());
+  const [localModeEntered, setLocalModeEntered] = useState(() => {
+    if (hasLocalProgress(localLibrary)) return true;
+    try { return localStorage.getItem(LOCAL_MODE_KEY) === "1"; } catch { return false; }
+  });
   const [books, setBooks] = useState(localLibrary.books);
   const [bookmarks, setBookmarks] = useState(localLibrary.bookmarks);
   const [sessions, setSessions] = useState(localLibrary.sessions);
@@ -203,6 +212,11 @@ function BooksApp() {
   );
   const isIos = typeof navigator !== "undefined" && /iphone|ipad|ipod/i.test(navigator.userAgent);
   const hasClientId = Boolean(getGoogleClientId());
+
+  function clearLocalMode() {
+    try { localStorage.removeItem(LOCAL_MODE_KEY); } catch {}
+    setLocalModeEntered(false);
+  }
 
   function restoreLocalShelf() {
     const local = loadLocalLibrary();
@@ -312,6 +326,7 @@ function BooksApp() {
         migrationCount = merged.bookCount;
       }
       if (sessionRef.current?.user.email !== activeSession.user.email) return;
+      if (connecting) clearLocalMode();
 
       // Auto-detect any PDFs in the OwlBooks/ Drive folder not yet tracked in library.json.
       let booksList = handle.data.books;
@@ -388,7 +403,7 @@ function BooksApp() {
         setSelectedSpineId(booksList[0].id);
       }
       if (migrationCount > 0) {
-        setNotice(`Synced ${migrationCount} local ${migrationCount === 1 ? "book" : "books"} to Google Drive`);
+        setNotice(`Moved ${migrationCount} ${migrationCount === 1 ? "book" : "books"} and your reading progress to Google Drive`);
       } else if (discoveredCount > 0) {
         setNotice(
           discoveredCount === 1
@@ -509,6 +524,8 @@ function BooksApp() {
   async function handleSignOut() {
     signOutGoogle(session?.accessToken);
     const localIds = restoreLocalShelf();
+    if (hasLocalProgress(libraryRef.current)) setLocalModeEntered(true);
+    else clearLocalMode();
     setShowSettingsModal(false);
     setShowAddToast(false);
     setNotice("");
@@ -658,7 +675,7 @@ function BooksApp() {
       }
 
       if (curSession) {
-        setUploading({ label: "Syncing library.json…", pct: 95 });
+        setUploading({ label: "Saving your reading progress…", pct: 95 });
         if (sessionRef.current?.user.email !== curSession.user.email) throw new DriveAuthError();
         await persistLibrary({ ...libraryRef.current, books: [...added, ...libraryRef.current.books] });
       }
@@ -885,17 +902,55 @@ function BooksApp() {
   const bookTitleMap = useMemo(() => new Map(books.map((b) => [b.id, b.title])), [books]);
 
   if ((reconnecting && !session) || (session && !folderId)) {
-    return <main className="wb-auth-wrap"><p role="status">{session ? "Loading and syncing your library…" : "Reconnecting to Google Drive…"}</p></main>;
+    return <main className="wb-auth-wrap"><p role="status">{session ? "Syncing your books and progress…" : "Connecting to Google Drive…"}</p></main>;
   }
 
   const signInDisabled = !hasClientId || signingIn || !!uploading;
-  const signInTitle = hasClientId ? "Sign in to upload local PDFs and sync reading progress" : "Google Drive sign-in is not configured";
+  const signInTitle = hasClientId ? "Link Google Drive to back up your PDFs and sync your reading progress" : "Google Drive sign-in is not configured";
   const signInButton = (label: string) => (
     <button type="button" className="wb-pill-btn" disabled={signInDisabled} title={signInTitle} onClick={() => void handleSignIn()}>
       <IconCloud size={15} />
       <span>{signingIn ? "Connecting…" : label}</span>
     </button>
   );
+
+  const homeLinks = (
+    <footer style={{ display: "flex", justifyContent: "center", gap: 16, marginTop: 20, color: "var(--muted)", fontSize: "0.85rem" }}>
+      <a href="/privacy.html" style={{ color: "inherit" }}>Privacy Policy</a>
+      <a href="https://github.com/pixca-net/owlbooks" target="_blank" rel="noopener noreferrer" style={{ color: "inherit" }}>GitHub</a>
+    </footer>
+  );
+
+  if (!session && !localModeEntered) {
+    return (
+      <main className="wb-auth-wrap">
+        <section className="wb-auth-card" aria-labelledby="landing-title">
+          <img src="/icon.svg" alt="" className="wb-auth-icon" />
+          <h1 id="landing-title" className="wb-brand-title">OwlBooks</h1>
+          <p className="wb-auth-sub">Read PDFs and listen with on-device voices, saved in this browser or synced to your Google Drive.</p>
+          <ul className="wb-auth-features">
+            <li>Book text and PDF view: Clean reading layout that strips repeated headers and page numbers.</li>
+            <li>On-device Read Aloud: Neural voices run in your browser with auto-scroll and a floating player.</li>
+            <li>Local or Google Drive: Keep books and reading progress in this browser, or link Google Drive to sync them in your own OwlBooks folder.</li>
+          </ul>
+          {error && <p className="wb-banner wb-banner-error" role="alert">{error}</p>}
+          <div style={{ display: "grid", justifyItems: "center", gap: 12 }}>
+            <button type="button" className="wb-cta" disabled={!hasClientId || signingIn} title={signInTitle} onClick={() => void handleSignIn()}>
+              <IconCloud size={16} />
+              <span>{signingIn ? "Connecting…" : "Link Google Drive"}</span>
+            </button>
+            <button type="button" className="wb-pill-btn" onClick={() => {
+              try { localStorage.setItem(LOCAL_MODE_KEY, "1"); } catch {}
+              setLocalModeEntered(true);
+            }}>
+              Use on this device
+            </button>
+          </div>
+          {homeLinks}
+        </section>
+      </main>
+    );
+  }
 
   const settingsModal = showSettingsModal && (
     <div className="wb-backdrop" onClick={() => setShowSettingsModal(false)}>
@@ -916,8 +971,8 @@ function BooksApp() {
             </>
           ) : (
             <>
-              <span>Local mode · saved in this browser</span>
-              {signInButton("Sign in with Google")}
+              <span>Saved on this device</span>
+              {signInButton("Link Google Drive")}
             </>
           )}
         </div>
@@ -1031,7 +1086,7 @@ function BooksApp() {
           <h1 className="wb-brand-title">OwlBooks</h1>
         </div>
         <div className="wb-top-pills">
-          {!session && signInButton("Sign in")}
+          {!session && signInButton("Link Google")}
           <button
             type="button"
             className="wb-pill-btn wb-pill-btn-crimson"
@@ -1189,26 +1244,23 @@ function BooksApp() {
         <p style={{ color: "var(--muted)", fontFamily: "var(--serif)" }}>Loading your Google Drive library…</p>
       ) : books.length === 0 ? (
         <section className="wb-empty-shelf" aria-label="Empty library">
-          <h3>Your OwlBooks shelf is empty</h3>
+          <h3>Your shelf is empty</h3>
           <p>{session
-            ? <>Add any PDF to save it to your Google Drive <code>OwlBooks/</code> folder and start reading or listening.</>
-            : "Add any PDF to start reading or listening locally, or sign in to sync with Google Drive."}</p>
-          <label className="wb-cta" style={{ display: "inline-flex", width: "auto", padding: "12px 24px", cursor: "pointer" }}>
-            <IconPlus size={16} />
-            <span>{uploading ? `Uploading ${uploading.pct}%…` : "Add your first PDF"}</span>
-            <input
-              type="file"
-              accept="application/pdf,.pdf"
-              multiple
-              className="wb-hidden-input"
+            ? "Add a PDF to start reading or listening. Your books and reading progress sync to the OwlBooks folder in your Google Drive."
+            : "Add a PDF to read or listen right here. Your books and reading progress stay in this browser, or link Google Drive anytime to sync across devices."}</p>
+          <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "center", alignItems: "center", gap: 12 }}>
+            <button
+              type="button"
+              className="wb-cta"
+              style={{ width: "auto", padding: "12px 24px" }}
               disabled={!!uploading}
-              onChange={(e) => {
-                const picked = e.target.files;
-                if (picked && picked.length > 0) void addPdfBooks(picked);
-                e.target.value = "";
-              }}
-            />
-          </label>
+              onClick={() => fileInputRef.current?.click()}
+            >
+              <IconPlus size={16} />
+              <span>{uploading ? `Uploading ${uploading.pct}%…` : "Add a PDF"}</span>
+            </button>
+            {!session && hasClientId && signInButton("Link Google Drive")}
+          </div>
         </section>
       ) : shelfView === "covers" ? (
         <section className="wb-covers-grid" aria-label="Book covers">
@@ -1243,7 +1295,7 @@ function BooksApp() {
                         setReadingId(book.id);
                       }}
                     >
-                      Drive
+                      {book.driveFileId ? "Drive" : "Local"}
                     </button>
                     <button type="button" className="wb-badge" onClick={() => setTrackingBookId(book.id)} aria-label={`Edit ${book.title}`}>
                       •••
@@ -1337,6 +1389,8 @@ function BooksApp() {
         </>
       )}
 
+      {homeLinks}
+
       {showAddToast && (
         <>
           <div className="wb-toast-backdrop" onClick={() => setShowAddToast(false)} />
@@ -1377,7 +1431,7 @@ function BooksApp() {
                 }}
               >
                 <IconCloud size={15} />
-                <span>{session ? "Pick from Drive" : "Sign in for Drive"}</span>
+                <span>{session ? "Pick from Drive" : "Link Google Drive"}</span>
               </button>
             </div>
           </div>
