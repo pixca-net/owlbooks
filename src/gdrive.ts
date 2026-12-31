@@ -360,6 +360,113 @@ export function normalizeLibrary(raw: unknown): LibraryData {
   };
 }
 
+export const LOCAL_LIBRARY_KEY = "owlbooks-local-library-v1";
+
+export function loadLocalLibrary(storage: Pick<Storage, "getItem"> = localStorage): LibraryData {
+  try {
+    return normalizeLibrary(JSON.parse(storage.getItem(LOCAL_LIBRARY_KEY) ?? "null"));
+  } catch {
+    return emptyLibrary();
+  }
+}
+
+export function saveLocalLibrary(data: LibraryData, storage: Pick<Storage, "setItem"> = localStorage): void {
+  storage.setItem(LOCAL_LIBRARY_KEY, JSON.stringify({
+    ...data,
+    books: data.books.map(({ coverDataUrl, ...book }) => book),
+  }));
+}
+
+export function clearLocalLibrary(storage: Pick<Storage, "removeItem"> = localStorage): void {
+  storage.removeItem(LOCAL_LIBRARY_KEY);
+}
+
+const bookFileKey = (book: Book) => JSON.stringify([book.fileName, book.fileSize]);
+const driveBookMatches = (drive: LibraryData) => new Map(drive.books.filter((book) => book.driveFileId)
+  .map((book) => [bookFileKey(book), book.id]));
+
+export function mergeLocalLibraryIntoDrive(
+  drive: LibraryData,
+  local: LibraryData,
+  uploaded: ReadonlyMap<string, string>,
+  cachedCovers: Readonly<Record<string, string>>,
+): LibraryData {
+  const matches = driveBookMatches(drive);
+  const books = new Map(drive.books.map((book) => [book.id, book]));
+  const ids = new Map<string, string>();
+  for (const book of local.books) {
+    const match = matches.get(bookFileKey(book));
+    const existing = match ? books.get(match) : undefined;
+    const coverDataUrl = cachedCovers[book.id] || book.coverDataUrl;
+    if (existing) {
+      ids.set(book.id, existing.id);
+      const notes = book.notes?.trim();
+      const existingNotes = existing.notes?.trim();
+      books.set(existing.id, {
+        ...existing,
+        currentPage: Math.max(existing.currentPage, book.currentPage),
+        totalPages: existing.totalPages || book.totalPages,
+        lastReadAt: Math.max(existing.lastReadAt ?? 0, book.lastReadAt ?? 0) || null,
+        status: existing.status === "finished" || book.status === "finished" ? "finished"
+          : existing.status === "reading" || book.status === "reading" ? "reading" : "unread",
+        startedAt: existing.startedAt ?? book.startedAt,
+        finishedAt: existing.finishedAt ?? book.finishedAt,
+        notes: notes && !(`\n\n${existingNotes || ""}\n\n`).includes(`\n\n${notes}\n\n`)
+          ? [existingNotes, notes].filter(Boolean).join("\n\n") : existing.notes,
+        coverDataUrl: existing.coverDataUrl || coverDataUrl,
+      });
+    } else {
+      const driveFileId = uploaded.get(book.id);
+      if (!driveFileId || books.has(book.id)) throw new Error(`Could not sync ${book.title}.`);
+      ids.set(book.id, book.id);
+      books.set(book.id, { ...book, driveFileId, coverDataUrl });
+    }
+  }
+  const remap = <T extends { bookId: string }>(entry: T): T => ({ ...entry, bookId: ids.get(entry.bookId) ?? entry.bookId });
+  const unique = <T,>(items: T[], key: (item: T) => string): T[] => {
+    const seen = new Set<string>();
+    return items.filter((item) => {
+      const value = key(item);
+      if (seen.has(value)) return false;
+      seen.add(value);
+      return true;
+    });
+  };
+  return {
+    ...drive,
+    books: [...books.values()],
+    bookmarks: unique([...drive.bookmarks, ...local.bookmarks.map(remap)], (bm) => JSON.stringify([bm.bookId, bm.page, bm.label])),
+    sessions: unique([...drive.sessions, ...local.sessions.map(remap)], (entry) => entry.id)
+      .sort((a, b) => b.createdAt - a.createdAt).slice(0, 300),
+  };
+}
+
+export async function migrateLocalLibrary(
+  drive: LibraryData,
+  cachedCovers: Readonly<Record<string, string>>,
+  io: { uploadBook(book: Book): Promise<string>; saveLibrary(data: LibraryData): Promise<string> },
+  storage: Pick<Storage, "getItem" | "removeItem"> = localStorage,
+): Promise<{ data: LibraryData; libraryFileId: string | null; bookCount: number }> {
+  const raw = storage.getItem(LOCAL_LIBRARY_KEY);
+  if (raw === null) return { data: drive, libraryFileId: null, bookCount: 0 };
+  const local = normalizeLibrary(JSON.parse(raw));
+  if (!local.books.length && !local.bookmarks.length && !local.sessions.length) {
+    clearLocalLibrary(storage);
+    return { data: drive, libraryFileId: null, bookCount: 0 };
+  }
+  const matches = driveBookMatches(drive);
+  const uploaded = new Map<string, string>();
+  for (const book of local.books) {
+    if (!matches.has(bookFileKey(book))) uploaded.set(book.id, await io.uploadBook(book));
+  }
+  const data = mergeLocalLibraryIntoDrive(drive, local, uploaded, cachedCovers);
+  const libraryFileId = await io.saveLibrary(data);
+  if (!libraryFileId) throw new Error("Drive did not confirm saving your library.");
+  if (storage.getItem(LOCAL_LIBRARY_KEY) !== raw) throw new Error("Local library changed during sync. Sign in again to sync your latest changes.");
+  clearLocalLibrary(storage);
+  return { data, libraryFileId, bookCount: local.books.length };
+}
+
 async function ensureAppFolder(token: string): Promise<string> {
   const q = encodeURIComponent(
     `name='${FOLDER_NAME}' and mimeType='application/vnd.google-apps.folder' and trashed=false`,
@@ -471,9 +578,24 @@ export async function uploadDrivePdf(
   folderId: string,
   fileName: string,
   bytes: ArrayBuffer,
+  localBookId?: string,
 ): Promise<string> {
+  const metadata: { name: string; mimeType: string; parents: string[]; appProperties?: Record<string, string> } = {
+    name: fileName, mimeType: "application/pdf", parents: [folderId],
+  };
+  if (localBookId) {
+    // An earlier migration may have uploaded the PDF before saving library.json.
+    const escape = (value: string) => value.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+    const q = `'${escape(folderId)}' in parents and trashed=false and mimeType='application/pdf' and name='${escape(fileName)}' and appProperties has { key='owlbooksLocalId' and value='${escape(localBookId)}' }`;
+    const lookup = await driveFetch(token, `${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=files(id,size)&spaces=drive`);
+    if (!lookup.ok) throw new Error(`Could not check the previous PDF upload (${lookup.status})`);
+    const result = (await lookup.json()) as { files?: { id: string; size: string }[] };
+    const existing = result.files?.find((file) => Number(file.size) === bytes.byteLength);
+    if (existing) return existing.id;
+    metadata.appProperties = { owlbooksLocalId: localBookId };
+  }
   const { body, boundary } = buildMultipartBody(
-    { name: fileName, mimeType: "application/pdf", parents: [folderId] },
+    metadata,
     "application/pdf",
     new Uint8Array(bytes),
   );
