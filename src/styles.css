@@ -217,6 +217,45 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .wb-cta:hover:not(:disabled) { background: var(--crimson-dark); }
 .wb-cta:disabled { opacity: 0.55; cursor: not-allowed; }
 
+.wb-hero-cta-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.wb-hero-cta-row .wb-cta {
+  flex: 1 1 180px;
+}
+.wb-cta-audio {
+  background: var(--surface-2);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  box-shadow: none;
+}
+.wb-cta-audio:hover:not(:disabled) {
+  background: var(--surface);
+  border-color: var(--crimson);
+  color: var(--crimson);
+}
+
+.wb-confirm-box {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: #fdf3f2;
+  border: 1px solid rgba(158, 42, 43, 0.35);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 0.88rem;
+}
+.wb-confirm-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  color: var(--fg);
+}
+
 /* Series Journey Card */
 .wb-journey {
   background: var(--surface);

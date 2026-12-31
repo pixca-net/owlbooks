@@ -60,6 +60,7 @@ export type LibraryData = {
   books: Book[];
   bookmarks: Bookmark[];
   sessions: ReadingSession[];
+  ignoredDriveIds?: string[];
 };
 
 export type GoogleUser = {
@@ -250,6 +251,9 @@ function normalizeLibrary(raw: unknown): LibraryData {
     books: Array.isArray(obj.books) ? obj.books : [],
     bookmarks: Array.isArray(obj.bookmarks) ? obj.bookmarks : [],
     sessions: Array.isArray(obj.sessions) ? obj.sessions : [],
+    ignoredDriveIds: Array.isArray(obj.ignoredDriveIds)
+      ? obj.ignoredDriveIds.filter((x): x is string => typeof x === "string")
+      : [],
   };
 }
 

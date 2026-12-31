@@ -129,6 +129,7 @@ function BooksApp() {
   const [books, setBooks] = useState<Book[]>([]);
   const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
   const [sessions, setSessions] = useState<ReadingSession[]>([]);
+  const [ignoredDriveIds, setIgnoredDriveIds] = useState<string[]>([]);
   const [covers, setCovers] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(false);
   const [syncing, setSyncing] = useState(false);
@@ -158,8 +159,8 @@ function BooksApp() {
   folderIdRef.current = folderId;
   const libraryFileIdRef = useRef<string | null>(libraryFileId);
   libraryFileIdRef.current = libraryFileId;
-  const libraryRef = useRef<LibraryData>({ version: 1, books, bookmarks, sessions });
-  libraryRef.current = { version: 1, books, bookmarks, sessions };
+  const libraryRef = useRef<LibraryData>({ version: 1, books, bookmarks, sessions, ignoredDriveIds });
+  libraryRef.current = { version: 1, books, bookmarks, sessions, ignoredDriveIds };
   const saveChainRef = useRef<Promise<void>>(Promise.resolve());
 
   const isStandalone = typeof window !== "undefined" && (
@@ -183,6 +184,7 @@ function BooksApp() {
     setBooks(nextData.books);
     setBookmarks(nextData.bookmarks);
     setSessions(nextData.sessions);
+    setIgnoredDriveIds(nextData.ignoredDriveIds ?? []);
     libraryRef.current = nextData;
 
     const task = saveChainRef.current.then(async () => {
@@ -222,13 +224,14 @@ function BooksApp() {
 
       // Auto-detect any PDFs in the OwlBooks/ Drive folder not yet tracked in library.json.
       let booksList = handle.data.books;
+      const ignoredSet = new Set(handle.data.ignoredDriveIds ?? []);
       let discoveredCount = 0;
       try {
         const drivePdfs = await listDriveFolderPdfs(activeSession.accessToken, handle.folderId);
         const knownDriveIds = new Set(booksList.map((b) => b.driveFileId));
         const newBooks: Book[] = [];
         for (const pdf of drivePdfs) {
-          if (knownDriveIds.has(pdf.id)) continue;
+          if (knownDriveIds.has(pdf.id) || ignoredSet.has(pdf.id)) continue;
           const bookId = `book-${crypto.randomUUID().slice(0, 12)}`;
           newBooks.push({
             id: bookId,
@@ -257,6 +260,7 @@ function BooksApp() {
             books: booksList,
             bookmarks: handle.data.bookmarks,
             sessions: handle.data.sessions,
+            ignoredDriveIds: handle.data.ignoredDriveIds ?? [],
           };
           const nextFileId = await saveDriveLibrary(
             activeSession.accessToken,
@@ -274,6 +278,7 @@ function BooksApp() {
       setBooks(booksList);
       setBookmarks(handle.data.bookmarks);
       setSessions(handle.data.sessions);
+      setIgnoredDriveIds(handle.data.ignoredDriveIds ?? []);
 
       // Hydrate covers from Google Drive library.json first so PC & phone show covers immediately.
       const mergedCovers: Record<string, string> = { ...cachedCovers };
@@ -387,8 +392,10 @@ function BooksApp() {
       }
 
       if (newBooks.length > 0) {
+        const readdedIds = new Set(newBooks.map((b) => b.driveFileId));
+        const nextIgnored = (libraryRef.current.ignoredDriveIds ?? []).filter((id) => !readdedIds.has(id));
         const nextBooks = [...newBooks, ...libraryRef.current.books];
-        await persistLibrary({ ...libraryRef.current, books: nextBooks });
+        await persistLibrary({ ...libraryRef.current, books: nextBooks, ignoredDriveIds: nextIgnored });
         if (newBooks[0]) setSelectedSpineId(newBooks[0].id);
         const skipNote = skipped > 0 ? ` (${skipped} already in library)` : "";
         setNotice(
@@ -580,13 +587,12 @@ function BooksApp() {
     }
   }
 
-  async function deleteBook(bookId: string) {
+  async function deleteBook(bookId: string, deleteFromDrive: boolean) {
     const existing = libraryRef.current.books.find((b) => b.id === bookId);
     if (!existing) return;
-    if (!confirm(`Delete "${existing.title}" from OwlBooks and remove its PDF from Google Drive?`)) return;
     try {
       const curSession = sessionRef.current;
-      if (curSession && existing.driveFileId) {
+      if (deleteFromDrive && curSession && existing.driveFileId) {
         await deleteDriveFile(curSession.accessToken, existing.driveFileId);
       }
       await deleteCachedBook(bookId);
@@ -595,18 +601,27 @@ function BooksApp() {
         delete next[bookId];
         return next;
       });
+      const prevIgnored = libraryRef.current.ignoredDriveIds ?? [];
+      const nextIgnored = !deleteFromDrive && existing.driveFileId
+        ? Array.from(new Set([...prevIgnored, existing.driveFileId]))
+        : prevIgnored.filter((id) => id !== existing.driveFileId);
       const nextData: LibraryData = {
         version: 1,
         books: libraryRef.current.books.filter((b) => b.id !== bookId),
         bookmarks: libraryRef.current.bookmarks.filter((bm) => bm.bookId !== bookId),
         sessions: libraryRef.current.sessions.filter((s) => s.bookId !== bookId),
+        ignoredDriveIds: nextIgnored,
       };
       await persistLibrary(nextData);
       if (trackingBookId === bookId) setTrackingBookId(null);
       if (readingId === bookId) setReadingId(null);
-      setNotice(`Deleted "${existing.title}"`);
+      setNotice(
+        deleteFromDrive
+          ? `Deleted "${existing.title}" from library and Google Drive`
+          : `Removed "${existing.title}" from library (PDF kept in Google Drive)`,
+      );
     } catch (err) {
-      handleDriveError(err, "Could not delete book from Google Drive");
+      handleDriveError(err, "Could not remove book");
     }
   }
 
@@ -1214,7 +1229,7 @@ function BooksApp() {
           onClose={() => setTrackingBookId(null)}
           onSave={(patch) => patchBook(trackingBook.id, patch)}
           onReplacePdf={(file) => replaceBookPdf(trackingBook.id, file)}
-          onDeleteBook={() => deleteBook(trackingBook.id)}
+          onDeleteBook={(deleteFromDrive) => deleteBook(trackingBook.id, deleteFromDrive)}
           onDeleteBookmark={deleteBookmark}
           onOpenReader={() => {
             setTrackingBookId(null);
@@ -1244,7 +1259,7 @@ function TrackBookModal({
   onClose(): void;
   onSave(patch: Partial<Pick<Book, "title" | "author" | "status" | "currentPage" | "totalPages" | "rating" | "notes">>): Promise<void>;
   onReplacePdf(file: File): Promise<void>;
-  onDeleteBook(): Promise<void>;
+  onDeleteBook(deleteFromDrive: boolean): Promise<void>;
   onDeleteBookmark(id: string): Promise<void>;
   onOpenReader(): void;
 }) {
@@ -1256,6 +1271,9 @@ function TrackBookModal({
   const [rating, setRating] = useState<number | null>(book.rating);
   const [notes, setNotes] = useState(book.notes);
   const [saving, setSaving] = useState(false);
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [deleteFromDrive, setDeleteFromDrive] = useState(false);
+  const [deleting, setDeleting] = useState(false);
 
   return (
     <div className="wb-backdrop" onClick={onClose}>
@@ -1381,10 +1399,51 @@ function TrackBookModal({
               }}
             />
           </label>
-          <button type="button" className="wb-pill-btn" style={{ color: "var(--crimson)" }} onClick={() => void onDeleteBook()}>
-            Delete book
+          <button
+            type="button"
+            className="wb-pill-btn"
+            style={{ color: "var(--crimson)" }}
+            onClick={() => setConfirmingDelete((v) => !v)}
+          >
+            Remove book
           </button>
         </div>
+
+        {confirmingDelete && (
+          <div className="wb-confirm-box" role="alert">
+            <div>
+              Remove <strong>{book.title}</strong> from your OwlBooks library? You can re-add it later via <strong>Pick from Drive</strong>.
+            </div>
+            <label className="wb-confirm-check">
+              <input
+                type="checkbox"
+                checked={deleteFromDrive}
+                onChange={(e) => setDeleteFromDrive(e.target.checked)}
+              />
+              <span>Also permanently delete the PDF file from Google Drive</span>
+            </label>
+            <div className="wb-action-row" style={{ marginTop: 0 }}>
+              <button
+                type="button"
+                className="wb-pill-btn wb-pill-btn-crimson"
+                disabled={deleting}
+                onClick={async () => {
+                  setDeleting(true);
+                  try {
+                    await onDeleteBook(deleteFromDrive);
+                  } finally {
+                    setDeleting(false);
+                  }
+                }}
+              >
+                {deleting ? "Removing…" : deleteFromDrive ? "Delete from library & Drive" : "Remove from library only"}
+              </button>
+              <button type="button" className="wb-pill-btn" disabled={deleting} onClick={() => setConfirmingDelete(false)}>
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );
