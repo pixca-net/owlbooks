@@ -178,7 +178,9 @@ function BooksApp() {
 
   function handleDriveError(err: unknown, fallback: string) {
     if (err instanceof DriveAuthError) {
+      sessionRef.current = null;
       setSession(null);
+      void clearAllCachedData();
       setReadingId(null);
       setError(err.message);
       return;
@@ -395,7 +397,7 @@ function BooksApp() {
   async function handleSignOut() {
     signOutGoogle(session?.accessToken);
     attemptedCoverIdsRef.current.clear();
-    await clearAllCachedData();
+    sessionRef.current = null;
     setSession(null);
     setFolderId(null);
     setLibraryFileId(null);
@@ -409,6 +411,7 @@ function BooksApp() {
     setShowAddToast(false);
     setNotice("");
     setError("");
+    await clearAllCachedData();
   }
 
   async function pickFromGoogleDrive() {
@@ -696,7 +699,7 @@ function BooksApp() {
     if (!curSession) throw new DriveAuthError();
     if (!book.driveFileId) throw new Error("No Google Drive PDF linked to this book.");
     const bytes = await downloadDrivePdf(curSession.accessToken, book.driveFileId);
-    await putCachedPdf(book.id, bytes.slice(0));
+    if (sessionRef.current === curSession) await putCachedPdf(book.id, bytes.slice(0));
     return bytes;
   }
 

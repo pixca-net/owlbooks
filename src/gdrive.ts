@@ -215,12 +215,13 @@ export async function signInWithGoogle(prompt: "" | "consent" | "select_account"
 
 export function signOutGoogle(accessToken?: string | null): void {
   saveSession(null);
-  if (accessToken && window.google?.accounts?.oauth2) {
-    try {
-      window.google.accounts.oauth2.revoke(accessToken);
-    } catch {
-      // Ignore revoke errors
-    }
+  if (accessToken) {
+    void fetch("https://oauth2.googleapis.com/revoke", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ token: accessToken }),
+      keepalive: true,
+    }).catch(() => {});
   }
 }
 
@@ -243,12 +244,18 @@ function emptyLibrary(): LibraryData {
   return { version: 1, books: [], bookmarks: [], sessions: [] };
 }
 
-function normalizeLibrary(raw: unknown): LibraryData {
+export function normalizeLibrary(raw: unknown): LibraryData {
   if (!raw || typeof raw !== "object") return emptyLibrary();
   const obj = raw as Partial<LibraryData>;
   return {
     version: 1,
-    books: Array.isArray(obj.books) ? obj.books : [],
+    books: Array.isArray(obj.books) ? obj.books.filter((book) => book && typeof book === "object" && !Array.isArray(book)).map((book) => ({
+      ...book,
+      coverDataUrl: typeof book.coverDataUrl === "string" && /^data:image\/(?:jpeg|png|webp);base64,/i.test(book.coverDataUrl)
+        ? book.coverDataUrl
+        : undefined,
+      color: typeof book.color === "string" && /^#[0-9a-f]{6}$/i.test(book.color) ? book.color : "",
+    })) : [],
     bookmarks: Array.isArray(obj.bookmarks) ? obj.bookmarks : [],
     sessions: Array.isArray(obj.sessions) ? obj.sessions : [],
     ignoredDriveIds: Array.isArray(obj.ignoredDriveIds)

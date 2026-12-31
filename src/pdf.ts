@@ -1,6 +1,6 @@
-export const PDFJS_BASE = "https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38";
-const PDFJS_URL = `${PDFJS_BASE}/build/pdf.min.mjs`;
-const PDFJS_WORKER_URL = `${PDFJS_BASE}/build/pdf.worker.min.mjs`;
+import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
+
+const PDFJS_BASE = "https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38";
 
 export type PdfViewport = { width: number; height: number };
 export type PdfRenderTask = { promise: Promise<void>; cancel(): void };
@@ -21,6 +21,7 @@ type PdfJsModule = {
     data: ArrayBuffer | Uint8Array;
     cMapUrl?: string;
     cMapPacked?: boolean;
+    isEvalSupported?: boolean;
     standardFontDataUrl?: string;
   }): { promise: Promise<PdfDocumentProxy> };
 };
@@ -34,15 +35,11 @@ export type ParsedPageText = {
 
 let pdfJsPromise: Promise<PdfJsModule> | null = null;
 
-// shortcut: loads pdfjs-dist from pinned jsDelivr CDN so Android Chrome renders PDFs & parses text without npm lockfile changes.
 export async function loadPdfJs(): Promise<PdfJsModule> {
   if (!pdfJsPromise) {
     pdfJsPromise = (async () => {
-      const mod = (await import(/* @vite-ignore */ PDFJS_URL)) as PdfJsModule;
-      const workerResp = await fetch(PDFJS_WORKER_URL);
-      if (!workerResp.ok) throw new Error("Failed to load PDF worker");
-      const blob = new Blob([await workerResp.text()], { type: "text/javascript" });
-      mod.GlobalWorkerOptions.workerSrc = URL.createObjectURL(blob);
+      const mod = (await import("pdfjs-dist")) as PdfJsModule;
+      mod.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
       return mod;
     })().catch((err) => {
       pdfJsPromise = null;
@@ -56,6 +53,7 @@ export async function openPdfDocument(data: ArrayBuffer | Uint8Array): Promise<P
   const pdfjs = await loadPdfJs();
   return pdfjs.getDocument({
     data,
+    isEvalSupported: false,
     cMapUrl: `${PDFJS_BASE}/cmaps/`,
     cMapPacked: true,
     standardFontDataUrl: `${PDFJS_BASE}/standard_fonts/`,
