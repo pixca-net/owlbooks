@@ -19,6 +19,7 @@ import {
   listDriveFolderPdfs,
   loadDriveLibrary,
   loadSavedSession,
+  pickDrivePdfs,
   saveDriveLibrary,
   signInWithGoogle,
   signOutGoogle,
@@ -340,6 +341,67 @@ function BooksApp() {
     setTrackingBookId(null);
     setNotice("");
     setError("");
+  }
+
+  async function pickFromGoogleDrive() {
+    const curSession = sessionRef.current;
+    if (!curSession) {
+      setError("Sign in to Google Drive first");
+      return;
+    }
+    setError("");
+    setNotice("");
+    try {
+      const picked = await pickDrivePdfs(curSession.accessToken, folderIdRef.current);
+      if (picked.length === 0) return;
+
+      const knownDriveIds = new Set(libraryRef.current.books.map((b) => b.driveFileId));
+      const newBooks: Book[] = [];
+      let skipped = 0;
+
+      for (const pdf of picked) {
+        if (knownDriveIds.has(pdf.id)) {
+          skipped += 1;
+          continue;
+        }
+        knownDriveIds.add(pdf.id);
+        const bookId = `book-${crypto.randomUUID().slice(0, 12)}`;
+        newBooks.push({
+          id: bookId,
+          title: titleFromFileName(pdf.name),
+          author: "",
+          fileName: pdf.name,
+          fileSize: pdf.size,
+          driveFileId: pdf.id,
+          color: pickBookColor(bookId),
+          status: "unread",
+          currentPage: 0,
+          totalPages: 0,
+          addedAt: Date.now(),
+          startedAt: null,
+          finishedAt: null,
+          lastReadAt: null,
+          rating: null,
+          notes: "",
+        });
+      }
+
+      if (newBooks.length > 0) {
+        const nextBooks = [...newBooks, ...libraryRef.current.books];
+        await persistLibrary({ ...libraryRef.current, books: nextBooks });
+        if (newBooks[0]) setSelectedSpineId(newBooks[0].id);
+        const skipNote = skipped > 0 ? ` (${skipped} already in library)` : "";
+        setNotice(
+          newBooks.length === 1
+            ? `Linked "${newBooks[0].title}" from Google Drive${skipNote}`
+            : `Linked ${newBooks.length} PDFs from Google Drive${skipNote}`,
+        );
+      } else if (skipped > 0) {
+        setNotice(skipped === 1 ? "That PDF is already in your library" : "All selected PDFs are already in your library");
+      }
+    } catch (err) {
+      handleDriveError(err, "Could not open Google Drive Picker (ensure Google Picker API is enabled)");
+    }
   }
 
   async function addPdfBooks(files: FileList | File[]) {
@@ -729,6 +791,16 @@ function BooksApp() {
               }}
             />
           </label>
+          <button
+            type="button"
+            className="wb-pill-btn"
+            disabled={!!uploading}
+            onClick={() => void pickFromGoogleDrive()}
+            title="Link existing PDFs from your Google Drive without duplicating them"
+          >
+            <IconCloud size={15} />
+            <span>Pick from Drive</span>
+          </button>
           {activeBook && (
             <button
               type="button"

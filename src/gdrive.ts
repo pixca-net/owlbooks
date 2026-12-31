@@ -105,24 +105,6 @@ type TokenClient = {
   requestAccessToken(opts?: { prompt?: string }): void;
 };
 
-declare global {
-  interface Window {
-    google?: {
-      accounts?: {
-        oauth2?: {
-          initTokenClient(config: {
-            client_id: string;
-            scope: string;
-            callback: (resp: TokenResponse) => void;
-            error_callback?: (err: { type?: string; message?: string }) => void;
-          }): TokenClient;
-          revoke(token: string, done?: () => void): void;
-        };
-      };
-    };
-  }
-}
-
 export function getGoogleClientId(): string {
   return (import.meta.env.VITE_GOOGLE_CLIENT_ID || "").trim();
 }
@@ -411,4 +393,150 @@ export async function deleteDriveFile(token: string, driveFileId: string): Promi
   if (!res.ok && res.status !== 404) {
     throw new Error(`Could not delete file from Google Drive (${res.status})`);
   }
+}
+
+const GAPI_SCRIPT_URL = "https://apis.google.com/js/api.js";
+
+type PickerDoc = {
+  id: string;
+  name?: string;
+  sizeBytes?: number;
+  mimeType?: string;
+};
+
+type PickerCallbackData = {
+  action: string;
+  docs?: PickerDoc[];
+};
+
+declare global {
+  interface Window {
+    gapi?: {
+      load(api: string, cb: { callback: () => void; onerror?: () => void }): void;
+    };
+    google?: {
+      accounts?: {
+        oauth2?: {
+          initTokenClient(config: {
+            client_id: string;
+            scope: string;
+            callback: (resp: TokenResponse) => void;
+            error_callback?: (err: { type?: string; message?: string }) => void;
+          }): TokenClient;
+          revoke(token: string, done?: () => void): void;
+        };
+      };
+      picker?: {
+        ViewId: { DOCS: string };
+        Feature: { MULTISELECT_ENABLED: string };
+        Action: { PICKED: string; CANCEL: string };
+        DocsView: new (viewId?: string) => {
+          setMimeTypes(mimeTypes: string): unknown;
+          setIncludeFolders(v: boolean): unknown;
+          setParent(folderId: string): unknown;
+        };
+        PickerBuilder: new () => {
+          setOAuthToken(token: string): unknown;
+          setAppId(appId: string): unknown;
+          setOrigin(origin: string): unknown;
+          enableFeature(feature: string): unknown;
+          addView(view: unknown): unknown;
+          setTitle(title: string): unknown;
+          setCallback(cb: (data: PickerCallbackData) => void): unknown;
+          build(): { setVisible(v: boolean): void };
+        };
+      };
+    };
+  }
+}
+
+let pickerLoadPromise: Promise<void> | null = null;
+
+function loadGooglePicker(): Promise<void> {
+  if (typeof window === "undefined") return Promise.reject(new Error("Browser required"));
+  if (window.google?.picker) return Promise.resolve();
+  if (!pickerLoadPromise) {
+    pickerLoadPromise = new Promise<void>((resolve, reject) => {
+      const initPicker = () => {
+        if (!window.gapi) {
+          pickerLoadPromise = null;
+          reject(new Error("Google API loader did not initialize."));
+          return;
+        }
+        window.gapi.load("picker", {
+          callback: () => resolve(),
+          onerror: () => {
+            pickerLoadPromise = null;
+            reject(new Error("Could not load Google Drive Picker."));
+          },
+        });
+      };
+
+      if (window.gapi) {
+        initPicker();
+        return;
+      }
+      const existing = document.querySelector<HTMLScriptElement>(`script[src="${GAPI_SCRIPT_URL}"]`);
+      if (existing) {
+        existing.addEventListener("load", initPicker, { once: true });
+        existing.addEventListener("error", () => {
+          pickerLoadPromise = null;
+          reject(new Error("Failed to load Google API script."));
+        }, { once: true });
+        return;
+      }
+      const script = document.createElement("script");
+      script.src = GAPI_SCRIPT_URL;
+      script.async = true;
+      script.defer = true;
+      script.onload = initPicker;
+      script.onerror = () => {
+        pickerLoadPromise = null;
+        reject(new Error("Failed to load Google API script."));
+      };
+      document.head.appendChild(script);
+    });
+  }
+  return pickerLoadPromise;
+}
+
+/**
+ * Opens Google Drive Picker filtered to PDFs (starting in the OwlBooks folder when available).
+ * Grants OwlBooks drive.file access to the existing file ID without copying or duplicating it.
+ */
+export async function pickDrivePdfs(token: string, folderId?: string | null): Promise<DrivePdfFile[]> {
+  await loadGooglePicker();
+  const pickerNs = window.google?.picker;
+  if (!pickerNs) throw new Error("Google Drive Picker is unavailable.");
+
+  const clientId = getGoogleClientId();
+  const appId = clientId.split("-")[0] || "";
+
+  return new Promise<DrivePdfFile[]>((resolve) => {
+    const view = new pickerNs.DocsView(pickerNs.ViewId.DOCS);
+    view.setMimeTypes("application/pdf");
+    view.setIncludeFolders(true);
+    if (folderId) view.setParent(folderId);
+
+    const builder = new pickerNs.PickerBuilder();
+    builder.setOAuthToken(token);
+    if (appId) builder.setAppId(appId);
+    builder.setOrigin(window.location.origin);
+    builder.enableFeature(pickerNs.Feature.MULTISELECT_ENABLED);
+    builder.addView(view);
+    builder.setTitle("Select PDFs from Google Drive");
+    builder.setCallback((data: PickerCallbackData) => {
+      if (data.action === pickerNs.Action.PICKED) {
+        const picked = (data.docs || []).map((doc) => ({
+          id: doc.id,
+          name: doc.name || "Untitled.pdf",
+          size: Number(doc.sizeBytes) || 0,
+        }));
+        resolve(picked);
+      } else if (data.action === pickerNs.Action.CANCEL) {
+        resolve([]);
+      }
+    });
+    builder.build().setVisible(true);
+  });
 }
