@@ -19,6 +19,17 @@ export const CURATED_NEURAL_VOICES: NeuralVoiceMeta[] = [
   { id: "en_US-hfc_female-medium", label: "HFC · US Female", accent: "en-US" },
 ];
 
+export const VOICE_STORAGE_KEY = "owlbooks-tts-voice";
+export const DEFAULT_NEURAL_VOICE_URI = toNeuralVoiceURI(CURATED_NEURAL_VOICES[0].id);
+
+export function computeScrollDurationMs(rate: number): number {
+  return Math.max(80, Math.round(220 / Math.max(1, rate)));
+}
+
+export function computeLeadScrollSec(rate: number): number {
+  return Math.min(0.45, 0.22 * Math.max(1, rate));
+}
+
 export type VitsProgress = {
   url?: string;
   loaded: number;
