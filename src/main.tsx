@@ -41,6 +41,8 @@ import {
   IconLogOut,
   IconPlus,
   IconRefresh,
+  IconSettings,
+  IconUpload,
 } from "./icons";
 
 type ShelfView = "covers" | "spines";
@@ -139,6 +141,9 @@ function BooksApp() {
   const [selectedSpineId, setSelectedSpineId] = useState<string>("");
   const [trackingBookId, setTrackingBookId] = useState<string | null>(null);
   const [showStatsModal, setShowStatsModal] = useState(false);
+  const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [showAddToast, setShowAddToast] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [dailyGoalMin, setDailyGoalMin] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem(GOAL_STORAGE_KEY));
@@ -400,6 +405,8 @@ function BooksApp() {
     setCovers({});
     setReadingId(null);
     setTrackingBookId(null);
+    setShowSettingsModal(false);
+    setShowAddToast(false);
     setNotice("");
     setError("");
   }
@@ -838,89 +845,46 @@ function BooksApp() {
 
   return (
     <div className="wb-app">
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="application/pdf,.pdf"
+        multiple
+        className="wb-hidden-input"
+        disabled={!!uploading}
+        onChange={(e) => {
+          const picked = e.target.files;
+          if (picked && picked.length > 0) void addPdfBooks(picked);
+          e.target.value = "";
+        }}
+      />
+
       <header className="wb-header">
         <div className="wb-brand-row">
           <img src="/icon.svg" alt="" className="wb-brand-icon" />
-          <div>
-            <h1 className="wb-brand-title">OwlBooks</h1>
-            <p className="wb-brand-sub">{session.user.email}</p>
-          </div>
+          <h1 className="wb-brand-title">OwlBooks</h1>
         </div>
         <div className="wb-top-pills">
-          <label className="wb-pill-btn wb-pill-btn-crimson" style={{ cursor: uploading ? "wait" : "pointer" }}>
-            <IconPlus size={15} />
-            <span>{uploading ? `${uploading.pct}%` : "Add PDF"}</span>
-            <input
-              type="file"
-              accept="application/pdf,.pdf"
-              multiple
-              className="wb-hidden-input"
-              disabled={!!uploading}
-              onChange={(e) => {
-                const picked = e.target.files;
-                if (picked && picked.length > 0) void addPdfBooks(picked);
-                e.target.value = "";
-              }}
-            />
-          </label>
           <button
             type="button"
-            className="wb-pill-btn"
+            className="wb-pill-btn wb-pill-btn-crimson"
             disabled={!!uploading}
-            onClick={() => void pickFromGoogleDrive()}
-            title="Link existing PDFs from your Google Drive without duplicating them"
+            aria-expanded={showAddToast}
+            onClick={() => setShowAddToast((v) => !v)}
           >
-            <IconCloud size={15} />
-            <span>Pick from Drive</span>
-          </button>
-          {activeBook && (
-            <button
-              type="button"
-              className="wb-pill-btn"
-              title="Open with Read Aloud"
-              onClick={() => {
-                setAutoSpeakOnOpen(true);
-                setReadingId(activeBook.id);
-              }}
-            >
-              <IconHeadphones size={15} />
-              <span>Listen</span>
-            </button>
-          )}
-          <button type="button" className="wb-pill-btn wb-tabular" onClick={() => setShowStatsModal(true)}>
-            <IconChart size={15} />
-            <span>Stats · {stats.streak}d</span>
+            <IconPlus size={15} />
+            <span>{uploading ? `${uploading.pct}%` : "Add books"}</span>
           </button>
           <button
             type="button"
             className="wb-pill-btn"
-            disabled={loading || syncing}
-            onClick={() => void loadLibrary(session)}
+            onClick={() => {
+              setShowAddToast(false);
+              setShowSettingsModal(true);
+            }}
           >
-            <IconRefresh size={15} />
-            <span>{syncing || loading ? "Syncing…" : "Sync"}</span>
-          </button>
-          {!isStandalone && (installPrompt || isIos) && (
-            <button
-              type="button"
-              className="wb-pill-btn"
-              onClick={async () => {
-                if (installPrompt) {
-                  await installPrompt.prompt();
-                  await installPrompt.userChoice;
-                  setInstallPrompt(undefined);
-                } else {
-                  setShowIosInstall((v) => !v);
-                }
-              }}
-            >
-              <IconDownload size={15} />
-              <span>Install App</span>
-            </button>
-          )}
-          <button type="button" className="wb-pill-btn" onClick={() => void handleSignOut()}>
-            <IconLogOut size={15} />
-            <span>Sign out</span>
+            <IconSettings size={15} />
+            <span>Settings</span>
           </button>
         </div>
       </header>
@@ -966,7 +930,7 @@ function BooksApp() {
               <div className="wb-progress-track">
                 <div className="wb-progress-fill" style={{ width: `${bookPct(activeBook)}%` }} />
               </div>
-              <div className="wb-progress-row wb-tabular">
+              <div className="wb-hero-stats wb-tabular">
                 <strong>{bookPct(activeBook)}% complete</strong>
                 <span>{activeBook.totalPages ? `${activeBook.totalPages} pages` : "Google Drive PDF"}</span>
               </div>
@@ -1002,36 +966,41 @@ function BooksApp() {
       )}
 
       {books.length > 0 && (
-        <section className="wb-series-card" aria-label="Library progress">
-          <div className="wb-series-head">
-            <span>Library progress</span>
-            <span className="wb-tabular">{stats.overallPct}% overall</span>
+        <section className="wb-journey" aria-label="Library progress">
+          <div className="wb-kicker wb-tabular">Library progress · {stats.finished} of {books.length} finished</div>
+          <div className="wb-journey-row wb-tabular">
+            <span>
+              {stats.overallPct}% · {stats.pagesRead.toLocaleString()} pages read ·{" "}
+              <button type="button" className="wb-link-btn" onClick={() => setShowStatsModal(true)}>
+                View Stats →
+              </button>
+            </span>
           </div>
-          <div className="wb-series-segments">
+          <div
+            className="wb-segments"
+            style={{ gridTemplateColumns: `repeat(${Math.min(12, Math.max(1, books.length))}, 1fr)` }}
+          >
             {books.slice(0, 12).map((b) => {
               const p = bookPct(b);
               return (
                 <div key={b.id} className="wb-seg" title={`${b.title}: ${p}%`}>
-                  <div className="wb-seg-fill" style={{ width: `${p}%` }} />
+                  <div className={`wb-seg-fill ${b.status === "finished" ? "wb-seg-fill-done" : ""}`} style={{ width: `${p}%` }} />
                 </div>
               );
             })}
           </div>
-          <div className="wb-series-foot wb-tabular">
-            <strong>{stats.finished} / {books.length}</strong> finished · {stats.pagesRead.toLocaleString()} pages read
-          </div>
         </section>
       )}
 
-      <div className="wb-section-bar">
+      <div className="wb-section-head">
         <h2 className="wb-section-title wb-tabular">Your library ({books.length})</h2>
         {books.length > 0 && (
-          <div className="wb-segmented" role="tablist" aria-label="Library view">
+          <div className="wb-toggle" role="tablist" aria-label="Shelf layout">
             <button
               type="button"
               role="tab"
               aria-selected={shelfView === "covers"}
-              className={shelfView === "covers" ? "active" : ""}
+              className={`wb-toggle-btn ${shelfView === "covers" ? "active" : ""}`}
               onClick={() => setShelfView("covers")}
             >
               Covers
@@ -1040,7 +1009,7 @@ function BooksApp() {
               type="button"
               role="tab"
               aria-selected={shelfView === "spines"}
-              className={shelfView === "spines" ? "active" : ""}
+              className={`wb-toggle-btn ${shelfView === "spines" ? "active" : ""}`}
               onClick={() => setShelfView("spines")}
             >
               Spines
@@ -1119,7 +1088,10 @@ function BooksApp() {
       ) : (
         <>
           <section className="wb-shelf-card" aria-label="Book spines shelf">
-            <div className="wb-spines-row">
+            <div
+              className="wb-spines-row"
+              style={{ gridTemplateColumns: `repeat(${Math.min(10, Math.max(1, books.length))}, minmax(0, 1fr))` }}
+            >
               {books.map((book, idx) => {
                 const isSelected = selectedBook?.id === book.id;
                 const heightPct = 86 + ((idx * 5) % 13);
@@ -1194,6 +1166,122 @@ function BooksApp() {
             </section>
           )}
         </>
+      )}
+
+      {showAddToast && (
+        <>
+          <div className="wb-toast-backdrop" onClick={() => setShowAddToast(false)} />
+          <div className="wb-add-toast" role="dialog" aria-label="Add books">
+            <div className="wb-add-toast-head">
+              <span className="wb-add-toast-title">Add books</span>
+              <button
+                type="button"
+                className="wb-close-circle"
+                onClick={() => setShowAddToast(false)}
+                aria-label="Close"
+              >
+                ×
+              </button>
+            </div>
+            <div className="wb-add-toast-actions">
+              <button
+                type="button"
+                className="wb-pill-btn wb-pill-btn-crimson"
+                disabled={!!uploading}
+                onClick={() => {
+                  setShowAddToast(false);
+                  fileInputRef.current?.click();
+                }}
+              >
+                <IconUpload size={15} />
+                <span>Upload PDF</span>
+              </button>
+              <button
+                type="button"
+                className="wb-pill-btn"
+                disabled={!!uploading}
+                onClick={() => {
+                  setShowAddToast(false);
+                  void pickFromGoogleDrive();
+                }}
+              >
+                <IconCloud size={15} />
+                <span>Pick from Drive</span>
+              </button>
+            </div>
+          </div>
+        </>
+      )}
+
+      {showSettingsModal && (
+        <div className="wb-backdrop" onClick={() => setShowSettingsModal(false)}>
+          <div className="wb-modal" role="dialog" aria-modal="true" aria-label="Settings" onClick={(e) => e.stopPropagation()}>
+            <div className="wb-modal-head">
+              <h2 className="wb-modal-title">Settings</h2>
+              <button type="button" className="wb-close-circle" onClick={() => setShowSettingsModal(false)} aria-label="Close">×</button>
+            </div>
+
+            <div className="wb-settings-row">
+              <span className="wb-settings-email" title={session.user.email}>{session.user.email}</span>
+              <button
+                type="button"
+                className="wb-pill-btn"
+                onClick={() => void handleSignOut()}
+              >
+                <IconLogOut size={15} />
+                <span>Sign out</span>
+              </button>
+            </div>
+
+            <div className="wb-settings-actions">
+              <button
+                type="button"
+                className="wb-pill-btn wb-tabular"
+                onClick={() => {
+                  setShowSettingsModal(false);
+                  setShowStatsModal(true);
+                }}
+              >
+                <IconChart size={15} />
+                <span>Stats · {stats.streak}d</span>
+              </button>
+              <button
+                type="button"
+                className="wb-pill-btn"
+                disabled={loading || syncing}
+                onClick={() => {
+                  setShowSettingsModal(false);
+                  void loadLibrary(session);
+                }}
+              >
+                <IconRefresh size={15} />
+                <span>{syncing || loading ? "Syncing…" : "Sync"}</span>
+              </button>
+              <button
+                type="button"
+                className="wb-pill-btn"
+                disabled={isStandalone}
+                onClick={async () => {
+                  if (installPrompt) {
+                    await installPrompt.prompt();
+                    await installPrompt.userChoice;
+                    setInstallPrompt(undefined);
+                    setShowSettingsModal(false);
+                  } else if (isIos) {
+                    setShowIosInstall(true);
+                    setShowSettingsModal(false);
+                  } else {
+                    setNotice("Use your browser menu to install OwlBooks to your device");
+                    setShowSettingsModal(false);
+                  }
+                }}
+              >
+                <IconDownload size={15} />
+                <span>{isStandalone ? "Installed" : "Install App"}</span>
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {showStatsModal && (

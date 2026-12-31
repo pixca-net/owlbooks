@@ -42,7 +42,10 @@ button, input, select, textarea { font: inherit; color: inherit; }
 
 .wb-header {
   display: flex;
-  flex-direction: column;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
   gap: 12px;
   margin-bottom: 18px;
 }
@@ -1097,4 +1100,115 @@ button, input, select, textarea { font: inherit; color: inherit; }
 }
 .wb-tabular {
   font-variant-numeric: tabular-nums;
+}
+
+/* Add books floating toast */
+.wb-toast-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  background: transparent;
+}
+.wb-add-toast {
+  position: fixed;
+  left: 50%;
+  bottom: max(20px, env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  width: min(420px, calc(100% - 28px));
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  padding: 14px 16px;
+  box-shadow: 0 18px 42px rgba(24, 15, 8, 0.24);
+  z-index: 75;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.wb-add-toast-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.wb-add-toast-title {
+  font-family: var(--serif);
+  font-size: 0.96rem;
+  font-weight: 600;
+  color: var(--fg);
+}
+.wb-add-toast-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.wb-add-toast-actions .wb-pill-btn {
+  flex: 1 1 140px;
+  justify-content: center;
+  padding: 10px 14px;
+}
+
+/* Settings modal */
+.wb-settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 12px 14px;
+  margin-bottom: 12px;
+}
+.wb-settings-email {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.9rem;
+  font-weight: 500;
+  color: var(--fg);
+}
+.wb-settings-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.wb-settings-actions .wb-pill-btn {
+  flex: 1 1 110px;
+  justify-content: center;
+  padding: 10px 12px;
+}
+
+/* Stats modal extras */
+.wb-goal-card {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 13px 14px;
+  margin-bottom: 16px;
+}
+.wb-goal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.86rem;
+  margin-bottom: 8px;
+}
+.wb-journal-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.wb-journal-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  font-size: 0.84rem;
 }
