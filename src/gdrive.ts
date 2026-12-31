@@ -23,6 +23,7 @@ export type Book = {
   fileName: string;
   fileSize: number;
   driveFileId: string;
+  coverDataUrl?: string;
   color: string;
   status: BookStatus;
   currentPage: number;

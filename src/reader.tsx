@@ -583,8 +583,22 @@ export function EditorialReader({
       });
   }
 
-  function playAudioBuffer(buffer: AudioBuffer, idx: number, voiceId: string, runId: number) {
+  async function playAudioBuffer(buffer: AudioBuffer, idx: number, voiceId: string, runId: number) {
     const ctx = getAudioContext();
+    if (ctx.state === "suspended") {
+      try {
+        await ctx.resume();
+      } catch {
+        // Handled below if still suspended.
+      }
+    }
+    if (speechRunIdRef.current !== runId) return;
+    if (ctx.state !== "running") {
+      stopSpeech();
+      setShowAudioBar(true);
+      setTtsError("Tap Play to enable audio in this browser.");
+      return;
+    }
     cleanupAudioElement();
     cleanupNextAudio();
     try {
@@ -743,7 +757,7 @@ export function EditorialReader({
       if (speechSegments.length > 0) {
         continueAfterPageTurnRef.current = false;
         speakSegmentAt(0);
-      } else if (autoSkipCountRef.current < 2) {
+      } else if (autoSkipCountRef.current < 3) {
         const maxPage = numPagesRef.current || book.totalPages || 0;
         if (maxPage > 0 && pageRef.current < maxPage) {
           autoSkipCountRef.current += 1;
@@ -756,19 +770,39 @@ export function EditorialReader({
       }
       return;
     }
-    if (autoSpeak && !didAutoSpeakRef.current && speechSegments.length > 0 && !speaking) {
-      didAutoSpeakRef.current = true;
-      speakSegmentAt(0);
+    if (autoSpeak && !didAutoSpeakRef.current && !speaking) {
+      if (speechSegments.length > 0) {
+        didAutoSpeakRef.current = true;
+        speakSegmentAt(0);
+      } else if (autoSkipCountRef.current < 3) {
+        const maxPage = numPagesRef.current || book.totalPages || 0;
+        if (maxPage > 0 && pageRef.current < maxPage) {
+          autoSkipCountRef.current += 1;
+          continueAfterPageTurnRef.current = true;
+          didAutoSpeakRef.current = true;
+          jumpToPage(pageRef.current + 1, true);
+        } else {
+          didAutoSpeakRef.current = true;
+          setShowAudioBar(true);
+          setTtsError("No readable text on this page — turn to a text page to listen.");
+        }
+      }
     }
   }, [autoSpeak, parsed, speechSegments]);
 
   function toggleSpeech() {
     if (typeof window === "undefined") return;
+    // Unlock Web Audio synchronously inside the user tap/click gesture.
+    getAudioContext();
     if (speaking) {
       stopSpeech();
       return;
     }
-    if (speechSegmentsRef.current.length === 0) return;
+    if (speechSegmentsRef.current.length === 0) {
+      setShowAudioBar(true);
+      setTtsError("No readable text on this page — turn to a text page to listen.");
+      return;
+    }
     const startIdx = activeSegmentIdxRef.current !== null && activeSegmentIdxRef.current < speechSegmentsRef.current.length
       ? activeSegmentIdxRef.current
       : 0;

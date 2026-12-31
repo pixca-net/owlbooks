@@ -30,6 +30,16 @@ import {
   type ReadingSession,
 } from "./gdrive";
 import { EditorialReader } from "./reader";
+import {
+  IconBook,
+  IconChart,
+  IconCloud,
+  IconDownload,
+  IconHeadphones,
+  IconLogOut,
+  IconPlus,
+  IconRefresh,
+} from "./icons";
 
 type ShelfView = "covers" | "spines";
 type InstallEvent = Event & { prompt(): Promise<void>; userChoice: Promise<{ outcome: string }> };
@@ -91,8 +101,9 @@ function bookPct(book: Book): number {
 }
 
 function BookCover({ book, coverUrl, index }: { book: Book; coverUrl?: string; index: number }) {
-  if (coverUrl) {
-    return <img src={coverUrl} alt={book.title} className="wb-cover-img" />;
+  const src = coverUrl || book.coverDataUrl;
+  if (src) {
+    return <img src={src} alt={book.title} className="wb-cover-img" />;
   }
   return (
     <div
@@ -100,7 +111,7 @@ function BookCover({ book, coverUrl, index }: { book: Book; coverUrl?: string; i
       style={{ background: `linear-gradient(155deg, ${book.color || pickBookColor(book.id)} 0%, #1b1512 100%)` }}
     >
       <div className="wb-leather-border" />
-      <div className="wb-leather-num">BOOK {index + 1}</div>
+      <div className="wb-leather-num">Book {index + 1}</div>
       <div className="wb-leather-title">{book.title}</div>
       {book.author && <div className="wb-leather-author">{book.author}</div>}
     </div>
@@ -209,7 +220,14 @@ function BooksApp() {
       setBooks(handle.data.books);
       setBookmarks(handle.data.bookmarks);
       setSessions(handle.data.sessions);
-      setCovers(cachedCovers);
+
+      // Hydrate covers from Google Drive library.json first so PC & phone show covers immediately.
+      const mergedCovers: Record<string, string> = { ...cachedCovers };
+      for (const b of handle.data.books) {
+        if (b.coverDataUrl) mergedCovers[b.id] = b.coverDataUrl;
+      }
+      setCovers(mergedCovers);
+
       if (handle.data.books.length > 0 && !selectedSpineId) {
         setSelectedSpineId(handle.data.books[0].id);
       }
@@ -268,14 +286,14 @@ function BooksApp() {
     const curSession = sessionRef.current;
     const curFolder = folderIdRef.current;
     if (!curSession || !curFolder) {
-      setError("Sign in to Google Drive first.");
+      setError("Sign in to Google Drive first");
       return;
     }
     const list = Array.from(files).filter(
       (f) => f.name.toLowerCase().endsWith(".pdf") || f.type === "application/pdf",
     );
     if (list.length === 0) {
-      setError("Please select one or more PDF files.");
+      setError("Select one or more PDF files");
       return;
     }
     setError("");
@@ -290,12 +308,13 @@ function BooksApp() {
         const buf = await file.arrayBuffer();
 
         let exactPages = 0;
-        let coverDataUrl: string | null = null;
+        let coverDataUrl: string | undefined;
         try {
           setUploading({ label: `Reading ${file.name}…`, pct: 40 });
           const doc = await openPdfDocument(buf.slice(0));
           exactPages = doc.numPages;
-          coverDataUrl = await renderCoverThumbnail(doc);
+          const rendered = await renderCoverThumbnail(doc);
+          if (rendered) coverDataUrl = rendered;
           await doc.destroy().catch(() => {});
         } catch {
           // Page count & cover can still sync when opened.
@@ -317,6 +336,7 @@ function BooksApp() {
           fileName: file.name,
           fileSize: file.size,
           driveFileId,
+          coverDataUrl,
           color: pickBookColor(bookId),
           status: "unread",
           currentPage: 0,
@@ -340,8 +360,8 @@ function BooksApp() {
       if (nextBooks[0]) setSelectedSpineId(nextBooks[0].id);
       setNotice(
         addedCount === 1
-          ? `Added "${nextBooks[0].title}" to Google Drive.`
-          : `Added ${addedCount} PDFs to Google Drive.`,
+          ? `Added "${nextBooks[0].title}" to Google Drive`
+          : `Added ${addedCount} PDFs to Google Drive`,
       );
     } catch (err) {
       handleDriveError(err, "Could not upload PDF to Google Drive");
@@ -356,7 +376,7 @@ function BooksApp() {
     const existing = libraryRef.current.books.find((b) => b.id === bookId);
     if (!curSession || !curFolder || !existing) return;
     if (!file.name.toLowerCase().endsWith(".pdf") && file.type !== "application/pdf") {
-      setError("Please select a PDF file.");
+      setError("Select a PDF file");
       return;
     }
     setUploading({ label: `Uploading ${file.name}…`, pct: 35 });
@@ -365,11 +385,12 @@ function BooksApp() {
     try {
       const buf = await file.arrayBuffer();
       let exactPages = existing.totalPages;
-      let coverDataUrl: string | null = null;
+      let coverDataUrl: string | undefined = existing.coverDataUrl;
       try {
         const doc = await openPdfDocument(buf.slice(0));
         exactPages = doc.numPages;
-        coverDataUrl = await renderCoverThumbnail(doc);
+        const rendered = await renderCoverThumbnail(doc);
+        if (rendered) coverDataUrl = rendered;
         await doc.destroy().catch(() => {});
       } catch {}
 
@@ -385,11 +406,18 @@ function BooksApp() {
       }
       const nextBooks = libraryRef.current.books.map((b) =>
         b.id === bookId
-          ? { ...b, fileName: file.name, fileSize: file.size, driveFileId: newDriveFileId, totalPages: exactPages }
+          ? {
+              ...b,
+              fileName: file.name,
+              fileSize: file.size,
+              driveFileId: newDriveFileId,
+              coverDataUrl,
+              totalPages: exactPages,
+            }
           : b,
       );
       await persistLibrary({ ...libraryRef.current, books: nextBooks });
-      setNotice(`Replaced PDF with ${file.name} in Google Drive.`);
+      setNotice(`Replaced PDF with ${file.name}`);
     } catch (err) {
       handleDriveError(err, "Could not replace PDF in Google Drive");
     } finally {
@@ -399,7 +427,7 @@ function BooksApp() {
 
   async function patchBook(
     bookId: string,
-    patch: Partial<Pick<Book, "title" | "author" | "status" | "currentPage" | "totalPages" | "rating" | "notes">>,
+    patch: Partial<Pick<Book, "title" | "author" | "status" | "currentPage" | "totalPages" | "rating" | "notes" | "coverDataUrl">>,
   ) {
     try {
       const now = Date.now();
@@ -454,7 +482,7 @@ function BooksApp() {
       await persistLibrary(nextData);
       if (trackingBookId === bookId) setTrackingBookId(null);
       if (readingId === bookId) setReadingId(null);
-      setNotice(`Deleted "${existing.title}".`);
+      setNotice(`Deleted "${existing.title}"`);
     } catch (err) {
       handleDriveError(err, "Could not delete book from Google Drive");
     }
@@ -540,21 +568,30 @@ function BooksApp() {
           <img src="/icon.svg" alt="OwlBooks" className="wb-auth-icon" />
           <h1 className="wb-brand-title" style={{ marginBottom: 4 }}>OwlBooks</h1>
           <p className="wb-auth-sub">
-            Universal PDF reader, editorial Book Text mode, and in-browser neural Read Aloud — stored privately in your own Google Drive.
+            A quiet PDF reader and neural Read Aloud library stored in your own Google Drive.
           </p>
           <ul className="wb-auth-features">
-            <li>☁️ <strong>Google Drive sync:</strong> PDFs &amp; <code>library.json</code> live in your own <code>OwlBooks/</code> folder.</li>
-            <li>📖 <strong>Book Text &amp; PDF modes:</strong> clean reflowable typography with automatic header/footer removal.</li>
-            <li>🎧 <strong>Neural Read Aloud:</strong> gapless Web Audio voice synthesis with predictive auto-scroll.</li>
+            <li>
+              <IconCloud />
+              <span><strong>Your Google Drive:</strong> PDFs and <code>library.json</code> stay inside your private <code>OwlBooks/</code> folder.</span>
+            </li>
+            <li>
+              <IconBook />
+              <span><strong>Book Text and PDF modes:</strong> Reflowable typography with automatic running header and footer removal.</span>
+            </li>
+            <li>
+              <IconHeadphones />
+              <span><strong>On-device Read Aloud:</strong> Local neural voices with gapless Web Audio playback and auto-scroll.</span>
+            </li>
           </ul>
 
           {!hasClientId && (
-            <div className="wb-banner wb-banner-err" style={{ textAlign: "left", marginBottom: 14 }}>
-              <span><code>VITE_GOOGLE_CLIENT_ID</code> is not configured in this build.</span>
+            <div className="wb-banner wb-banner-error" style={{ textAlign: "left", marginBottom: 16 }}>
+              <span><code>VITE_GOOGLE_CLIENT_ID</code> is not configured in this build</span>
             </div>
           )}
           {error && (
-            <div className="wb-banner wb-banner-err" style={{ textAlign: "left", marginBottom: 14 }}>
+            <div className="wb-banner wb-banner-error" style={{ textAlign: "left", marginBottom: 16 }}>
               <span>{error}</span>
             </div>
           )}
@@ -592,7 +629,12 @@ function BooksApp() {
         }}
         onSavePage={(page) => patchBook(readingBook.id, { currentPage: page })}
         onSyncTotalPages={(totalPages) => patchBook(readingBook.id, { totalPages })}
-        onCoverExtracted={(url) => setCovers((prev) => ({ ...prev, [readingBook.id]: url }))}
+        onCoverExtracted={(url) => {
+          setCovers((prev) => ({ ...prev, [readingBook.id]: url }));
+          if (!readingBook.coverDataUrl) {
+            void patchBook(readingBook.id, { coverDataUrl: url });
+          }
+        }}
         onAddBookmark={(page, label) => addBookmark(readingBook.id, page, label)}
         onDeleteBookmark={deleteBookmark}
         onLogSession={(startPage, endPage, durationSec) => logSession(readingBook.id, startPage, endPage, durationSec)}
@@ -601,17 +643,19 @@ function BooksApp() {
   }
 
   return (
-    <main className="wb-shell">
-      <header className="wb-topbar">
-        <div className="wb-brand">
+    <div className="wb-app">
+      <header className="wb-header">
+        <div className="wb-brand-row">
           <img src="/icon.svg" alt="" className="wb-brand-icon" />
           <div>
             <h1 className="wb-brand-title">OwlBooks</h1>
+            <p className="wb-brand-sub">{session.user.email}</p>
           </div>
         </div>
-        <div className="wb-top-actions">
-          <label className="wb-icon-btn" style={{ cursor: uploading ? "wait" : "pointer", fontWeight: 600 }}>
-            {uploading ? `${uploading.pct}%` : "+ Add PDF"}
+        <div className="wb-top-pills">
+          <label className="wb-pill-btn wb-pill-btn-crimson" style={{ cursor: uploading ? "wait" : "pointer" }}>
+            <IconPlus size={15} />
+            <span>{uploading ? `${uploading.pct}%` : "Add PDF"}</span>
             <input
               type="file"
               accept="application/pdf,.pdf"
@@ -625,22 +669,37 @@ function BooksApp() {
               }}
             />
           </label>
-          <button type="button" className="wb-icon-btn" onClick={() => setShowStatsModal(true)} title="Reading stats & journal">
-            📊 Stats
+          {activeBook && (
+            <button
+              type="button"
+              className="wb-pill-btn"
+              title="Open with Read Aloud"
+              onClick={() => {
+                setAutoSpeakOnOpen(true);
+                setReadingId(activeBook.id);
+              }}
+            >
+              <IconHeadphones size={15} />
+              <span>Listen</span>
+            </button>
+          )}
+          <button type="button" className="wb-pill-btn wb-tabular" onClick={() => setShowStatsModal(true)}>
+            <IconChart size={15} />
+            <span>Stats · {stats.streak}d</span>
           </button>
           <button
             type="button"
-            className="wb-icon-btn"
+            className="wb-pill-btn"
             disabled={loading || syncing}
             onClick={() => void loadLibrary(session)}
-            title={`Synced with ${session.user.email}`}
           >
-            {syncing || loading ? "Syncing…" : "↻ Sync"}
+            <IconRefresh size={15} />
+            <span>{syncing || loading ? "Syncing…" : "Sync"}</span>
           </button>
           {!isStandalone && (installPrompt || isIos) && (
             <button
               type="button"
-              className="wb-icon-btn"
+              className="wb-pill-btn"
               onClick={async () => {
                 if (installPrompt) {
                   await installPrompt.prompt();
@@ -651,16 +710,13 @@ function BooksApp() {
                 }
               }}
             >
-              ⬇ App
+              <IconDownload size={15} />
+              <span>Install App</span>
             </button>
           )}
-          <button
-            type="button"
-            className="wb-icon-btn"
-            onClick={() => void handleSignOut()}
-            title={`Signed in as ${session.user.email}`}
-          >
-            Sign out
+          <button type="button" className="wb-pill-btn" onClick={() => void handleSignOut()}>
+            <IconLogOut size={15} />
+            <span>Sign out</span>
           </button>
         </div>
       </header>
@@ -668,24 +724,24 @@ function BooksApp() {
       {showIosInstall && (
         <div className="wb-banner">
           <span>In Safari, tap <strong>Share</strong> → <strong>Add to Home Screen</strong> to install OwlBooks.</span>
-          <button type="button" className="wb-badge" onClick={() => setShowIosInstall(false)}>×</button>
+          <button type="button" className="wb-badge" onClick={() => setShowIosInstall(false)}>Dismiss</button>
         </div>
       )}
       {uploading && (
         <div className="wb-banner">
-          <span>{uploading.label} ({uploading.pct}%)</span>
+          <span className="wb-tabular">{uploading.label} ({uploading.pct}%)</span>
         </div>
       )}
       {error && (
-        <div className="wb-banner wb-banner-err">
+        <div className="wb-banner wb-banner-error" role="alert">
           <span>{error}</span>
-          <button type="button" className="wb-badge" onClick={() => setError("")}>×</button>
+          <button type="button" className="wb-badge" onClick={() => setError("")}>Dismiss</button>
         </div>
       )}
       {notice && (
-        <div className="wb-banner wb-banner-ok">
+        <div className="wb-banner" role="status">
           <span>{notice}</span>
-          <button type="button" className="wb-badge" onClick={() => setNotice("")}>×</button>
+          <button type="button" className="wb-badge" onClick={() => setNotice("")}>Dismiss</button>
         </div>
       )}
 
@@ -696,9 +752,9 @@ function BooksApp() {
               <BookCover book={activeBook} coverUrl={covers[activeBook.id]} index={Math.max(0, books.indexOf(activeBook))} />
             </div>
             <div className="wb-hero-info">
-              <div className="wb-kicker">Continue Reading</div>
+              <div className="wb-kicker">Continue reading</div>
               <h2 className="wb-hero-title">{activeBook.title}</h2>
-              <div className="wb-hero-meta">
+              <div className="wb-hero-meta wb-tabular">
                 {activeBook.currentPage > 0
                   ? `Page ${activeBook.currentPage} of ${activeBook.totalPages || "?"}`
                   : activeBook.author || activeBook.fileName}
@@ -706,8 +762,8 @@ function BooksApp() {
               <div className="wb-progress-track">
                 <div className="wb-progress-fill" style={{ width: `${bookPct(activeBook)}%` }} />
               </div>
-              <div className="wb-progress-row">
-                <strong>{bookPct(activeBook)}% COMPLETE</strong>
+              <div className="wb-progress-row wb-tabular">
+                <strong>{bookPct(activeBook)}% complete</strong>
                 <span>{activeBook.totalPages ? `${activeBook.totalPages} pages` : "Google Drive PDF"}</span>
               </div>
             </div>
@@ -722,7 +778,8 @@ function BooksApp() {
                 setReadingId(activeBook.id);
               }}
             >
-              📖 {activeBook.currentPage > 0 ? "Continue Reading" : "Start Reading"}
+              <IconBook size={16} />
+              <span>{activeBook.currentPage > 0 ? "Continue reading" : "Start reading"}</span>
             </button>
             <button
               type="button"
@@ -733,7 +790,8 @@ function BooksApp() {
               }}
               title="Open and start Read Aloud"
             >
-              🎧 Read Aloud
+              <IconHeadphones size={16} />
+              <span>Read aloud</span>
             </button>
           </div>
         </section>
@@ -742,8 +800,8 @@ function BooksApp() {
       {books.length > 0 && (
         <section className="wb-series-card" aria-label="Library progress">
           <div className="wb-series-head">
-            <span>Library Progress</span>
-            <span className="wb-user-pill">{session.user.email}</span>
+            <span>Library progress</span>
+            <span className="wb-tabular">{stats.overallPct}% overall</span>
           </div>
           <div className="wb-series-segments">
             {books.slice(0, 12).map((b) => {
@@ -755,14 +813,14 @@ function BooksApp() {
               );
             })}
           </div>
-          <div className="wb-series-foot">
-            <strong>{stats.finished} / {books.length}</strong> finished · {stats.pagesRead.toLocaleString()} pages read · {stats.overallPct}% overall
+          <div className="wb-series-foot wb-tabular">
+            <strong>{stats.finished} / {books.length}</strong> finished · {stats.pagesRead.toLocaleString()} pages read
           </div>
         </section>
       )}
 
       <div className="wb-section-bar">
-        <h2 className="wb-section-title">Your Books ({books.length})</h2>
+        <h2 className="wb-section-title wb-tabular">Your library ({books.length})</h2>
         {books.length > 0 && (
           <div className="wb-segmented" role="tablist" aria-label="Library view">
             <button
@@ -792,9 +850,10 @@ function BooksApp() {
       ) : books.length === 0 ? (
         <section className="wb-empty-shelf" aria-label="Empty library">
           <h3>Your OwlBooks shelf is empty</h3>
-          <p>Add any PDF to upload it to your Google Drive <code>OwlBooks/</code> folder and start reading or listening.</p>
+          <p>Add any PDF to save it to your Google Drive <code>OwlBooks/</code> folder and start reading or listening.</p>
           <label className="wb-cta" style={{ display: "inline-flex", width: "auto", padding: "12px 24px", cursor: "pointer" }}>
-            {uploading ? `Uploading ${uploading.pct}%…` : "+ Add Your First PDF"}
+            <IconPlus size={16} />
+            <span>{uploading ? `Uploading ${uploading.pct}%…` : "Add your first PDF"}</span>
             <input
               type="file"
               accept="application/pdf,.pdf"
@@ -826,14 +885,14 @@ function BooksApp() {
                   <BookCover book={book} coverUrl={covers[book.id]} index={idx} />
                 </button>
                 <div>
-                  <div className="wb-cover-kicker">
-                    {book.totalPages ? `${book.totalPages} PAGES` : "PDF"}{book.author ? ` · ${book.author}` : ""}
+                  <div className="wb-cover-kicker wb-tabular">
+                    {book.totalPages ? `${book.totalPages} pages` : "PDF"}{book.author ? ` · ${book.author}` : ""}
                   </div>
                   <h3 className="wb-cover-title">{book.title}</h3>
                 </div>
-                <div className="wb-cover-foot">
+                <div className="wb-cover-foot wb-tabular">
                   <span>{book.status === "reading" ? `${pct}% · p.${book.currentPage}` : book.status}</span>
-                  <div style={{ display: "flex", gap: 5 }}>
+                  <div style={{ display: "flex", gap: 6 }}>
                     <button
                       type="button"
                       className="wb-badge wb-badge-offline"
@@ -842,7 +901,7 @@ function BooksApp() {
                         setReadingId(book.id);
                       }}
                     >
-                      ☁ Drive
+                      Drive
                     </button>
                     <button type="button" className="wb-badge" onClick={() => setTrackingBookId(book.id)} aria-label={`Edit ${book.title}`}>
                       •••
@@ -890,8 +949,8 @@ function BooksApp() {
                   <BookCover book={selectedBook} coverUrl={covers[selectedBook.id]} index={Math.max(0, books.indexOf(selectedBook))} />
                 </div>
                 <div className="wb-hero-info">
-                  <div className="wb-kicker">
-                    {selectedBook.totalPages ? `${selectedBook.totalPages} PAGES` : "GOOGLE DRIVE PDF"} · {bookPct(selectedBook)}%
+                  <div className="wb-kicker wb-tabular">
+                    {selectedBook.totalPages ? `${selectedBook.totalPages} pages` : "Google Drive PDF"} · {bookPct(selectedBook)}%
                   </div>
                   <h3 className="wb-hero-title" style={{ textTransform: "none", fontSize: "1.18rem" }}>
                     {selectedBook.title}
@@ -909,11 +968,12 @@ function BooksApp() {
                   setReadingId(selectedBook.id);
                 }}
               >
-                📖 Open Book {selectedBook.currentPage > 0 ? `(p. ${selectedBook.currentPage})` : ""}
+                <IconBook size={16} />
+                <span>Open book {selectedBook.currentPage > 0 ? `(p. ${selectedBook.currentPage})` : ""}</span>
               </button>
               <div className="wb-action-row">
                 <button type="button" className="wb-pill-btn" onClick={() => setTrackingBookId(selectedBook.id)}>
-                  Edit &amp; Notes
+                  Edit &amp; notes
                 </button>
                 <button
                   type="button"
@@ -923,7 +983,8 @@ function BooksApp() {
                     setReadingId(selectedBook.id);
                   }}
                 >
-                  🎧 Read Aloud
+                  <IconHeadphones size={15} />
+                  <span>Read aloud</span>
                 </button>
               </div>
             </section>
@@ -935,11 +996,11 @@ function BooksApp() {
         <div className="wb-backdrop" onClick={() => setShowStatsModal(false)}>
           <div className="wb-modal" role="dialog" aria-modal="true" aria-label="Reading stats and journal" onClick={(e) => e.stopPropagation()}>
             <div className="wb-modal-head">
-              <h2 className="wb-modal-title">Reading Stats &amp; Journal</h2>
+              <h2 className="wb-modal-title">Reading stats &amp; journal</h2>
               <button type="button" className="wb-close-circle" onClick={() => setShowStatsModal(false)} aria-label="Close">×</button>
             </div>
 
-            <div className="wb-stats-grid">
+            <div className="wb-stats-grid wb-tabular">
               <div className="wb-stat-tile">
                 <div className="wb-stat-num">{stats.finished} / {books.length}</div>
                 <div className="wb-stat-lbl">Books finished</div>
@@ -959,7 +1020,7 @@ function BooksApp() {
             </div>
 
             <div className="wb-goal-card">
-              <div className="wb-goal-head">
+              <div className="wb-goal-head wb-tabular">
                 <span>Daily reading goal</span>
                 <strong style={{ color: "var(--crimson)" }}>{stats.todayMin} / {dailyGoalMin} min today</strong>
               </div>
@@ -983,7 +1044,7 @@ function BooksApp() {
               </div>
             </div>
 
-            <div className="wb-journal-list">
+            <div className="wb-journal-list wb-tabular">
               <div className="wb-kicker" style={{ marginBottom: 4 }}>Progress by book</div>
               {books.map((b, idx) => (
                 <div key={b.id} className="wb-journal-row">
@@ -994,8 +1055,8 @@ function BooksApp() {
             </div>
 
             {sessions.length > 0 && (
-              <div className="wb-journal-list" style={{ marginTop: 14 }}>
-                <div className="wb-kicker" style={{ marginBottom: 4 }}>Reading Log</div>
+              <div className="wb-journal-list wb-tabular" style={{ marginTop: 16 }}>
+                <div className="wb-kicker" style={{ marginBottom: 4 }}>Reading log</div>
                 {sessions.slice(0, 12).map((s) => (
                   <div key={s.id} className="wb-journal-row">
                     <span>
@@ -1030,7 +1091,7 @@ function BooksApp() {
           }}
         />
       )}
-    </main>
+    </div>
   );
 }
 
@@ -1122,15 +1183,15 @@ function TrackBookModal({
 
         <label className="wb-field">
           Reading notes
-          <textarea rows={3} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Favorite quotes, chapter notes…" />
+          <textarea rows={3} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Quotes or chapter notes" />
         </label>
 
         {bookmarks.length > 0 && (
           <div style={{ marginBottom: 12 }}>
-            <div className="wb-kicker" style={{ marginBottom: 6 }}>Bookmarks</div>
+            <div className="wb-kicker" style={{ marginBottom: 8 }}>Bookmarks</div>
             {bookmarks.map((bm) => (
               <div key={bm.id} className="wb-bookmark-item">
-                <span><strong>p. {bm.page}</strong> — {bm.label}</span>
+                <span className="wb-tabular"><strong>p. {bm.page}</strong> — {bm.label}</span>
                 <div style={{ display: "flex", gap: 6 }}>
                   <button
                     type="button"
@@ -1172,7 +1233,7 @@ function TrackBookModal({
               }
             }}
           >
-            {saving ? "Saving…" : "Save Changes"}
+            {saving ? "Saving…" : "Save changes"}
           </button>
           <label className="wb-pill-btn">
             {uploadingPct !== null ? `Uploading ${uploadingPct}%…` : "Replace PDF"}
@@ -1189,7 +1250,7 @@ function TrackBookModal({
             />
           </label>
           <button type="button" className="wb-pill-btn" style={{ color: "var(--crimson)" }} onClick={() => void onDeleteBook()}>
-            Delete Book
+            Delete book
           </button>
         </div>
       </div>
