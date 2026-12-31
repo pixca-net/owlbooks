@@ -1,0 +1,1197 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { createRoot } from "react-dom/client";
+import "./styles.css";
+import {
+  clearAllCachedData,
+  deleteCachedBook,
+  getCachedPdf,
+  loadAllCachedCovers,
+  openPdfDocument,
+  putCachedCover,
+  putCachedPdf,
+  renderCoverThumbnail,
+} from "./pdf";
+import {
+  deleteDriveFile,
+  downloadDrivePdf,
+  DriveAuthError,
+  getGoogleClientId,
+  loadDriveLibrary,
+  loadSavedSession,
+  saveDriveLibrary,
+  signInWithGoogle,
+  signOutGoogle,
+  uploadDrivePdf,
+  type Book,
+  type Bookmark,
+  type BookStatus,
+  type DriveSession,
+  type LibraryData,
+  type ReadingSession,
+} from "./gdrive";
+import { EditorialReader } from "./reader";
+
+type ShelfView = "covers" | "spines";
+type InstallEvent = Event & { prompt(): Promise<void>; userChoice: Promise<{ outcome: string }> };
+
+const GOAL_STORAGE_KEY = "owlbooks-daily-goal-min";
+const SPINE_PALETTE = [
+  "#7a1f24",
+  "#1a4d3e",
+  "#203354",
+  "#6d3a1c",
+  "#1b3f66",
+  "#263e27",
+  "#4c2444",
+  "#28221d",
+] as const;
+
+function pickBookColor(seed: string): string {
+  let h = 0;
+  for (let i = 0; i < seed.length; i++) h = (h * 31 + seed.charCodeAt(i)) >>> 0;
+  return SPINE_PALETTE[h % SPINE_PALETTE.length];
+}
+
+function titleFromFileName(fileName: string): string {
+  return fileName
+    .replace(/\.pdf$/i, "")
+    .replace(/[_-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim() || "Untitled Book";
+}
+
+function formatDuration(sec: number): string {
+  const mins = Math.floor(sec / 60);
+  const rem = sec % 60;
+  if (mins >= 60) return `${Math.floor(mins / 60)}h ${mins % 60}m`;
+  return `${mins}:${String(rem).padStart(2, "0")}`;
+}
+
+function computeStreak(sessions: ReadingSession[]): number {
+  const days = new Set(sessions.map((s) => s.date));
+  if (!days.size) return 0;
+  const cursor = new Date();
+  const iso = (d: Date) => d.toISOString().slice(0, 10);
+  if (!days.has(iso(cursor))) {
+    cursor.setDate(cursor.getDate() - 1);
+    if (!days.has(iso(cursor))) return 0;
+  }
+  let streak = 0;
+  while (days.has(iso(cursor))) {
+    streak++;
+    cursor.setDate(cursor.getDate() - 1);
+  }
+  return streak;
+}
+
+function bookPct(book: Book): number {
+  if (book.status === "finished") return 100;
+  if (!book.totalPages || book.totalPages <= 0) return 0;
+  return Math.min(100, Math.round((book.currentPage / book.totalPages) * 100));
+}
+
+function BookCover({ book, coverUrl, index }: { book: Book; coverUrl?: string; index: number }) {
+  if (coverUrl) {
+    return <img src={coverUrl} alt={book.title} className="wb-cover-img" />;
+  }
+  return (
+    <div
+      className="wb-leather-cover"
+      style={{ background: `linear-gradient(155deg, ${book.color || pickBookColor(book.id)} 0%, #1b1512 100%)` }}
+    >
+      <div className="wb-leather-border" />
+      <div className="wb-leather-num">BOOK {index + 1}</div>
+      <div className="wb-leather-title">{book.title}</div>
+      {book.author && <div className="wb-leather-author">{book.author}</div>}
+    </div>
+  );
+}
+
+function BooksApp() {
+  const [session, setSession] = useState<DriveSession | null>(() => loadSavedSession());
+  const [signingIn, setSigningIn] = useState(false);
+  const [folderId, setFolderId] = useState<string | null>(null);
+  const [libraryFileId, setLibraryFileId] = useState<string | null>(null);
+
+  const [books, setBooks] = useState<Book[]>([]);
+  const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
+  const [sessions, setSessions] = useState<ReadingSession[]>([]);
+  const [covers, setCovers] = useState<Record<string, string>>({});
+  const [loading, setLoading] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [shelfView, setShelfView] = useState<ShelfView>("covers");
+  const [selectedSpineId, setSelectedSpineId] = useState<string>("");
+  const [trackingBookId, setTrackingBookId] = useState<string | null>(null);
+  const [showStatsModal, setShowStatsModal] = useState(false);
+  const [dailyGoalMin, setDailyGoalMin] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem(GOAL_STORAGE_KEY));
+      return [15, 25, 45, 60].includes(saved) ? saved : 15;
+    } catch {
+      return 15;
+    }
+  });
+  const [uploading, setUploading] = useState<{ label: string; pct: number } | null>(null);
+  const [readingId, setReadingId] = useState<string | null>(null);
+  const [autoSpeakOnOpen, setAutoSpeakOnOpen] = useState(false);
+  const [installPrompt, setInstallPrompt] = useState<InstallEvent | undefined>();
+  const [showIosInstall, setShowIosInstall] = useState(false);
+
+  const sessionRef = useRef<DriveSession | null>(session);
+  sessionRef.current = session;
+  const folderIdRef = useRef<string | null>(folderId);
+  folderIdRef.current = folderId;
+  const libraryFileIdRef = useRef<string | null>(libraryFileId);
+  libraryFileIdRef.current = libraryFileId;
+  const libraryRef = useRef<LibraryData>({ version: 1, books, bookmarks, sessions });
+  libraryRef.current = { version: 1, books, bookmarks, sessions };
+  const saveChainRef = useRef<Promise<void>>(Promise.resolve());
+
+  const isStandalone = typeof window !== "undefined" && (
+    window.matchMedia("(display-mode: standalone)").matches
+    || (navigator as Navigator & { standalone?: boolean }).standalone === true
+  );
+  const isIos = typeof navigator !== "undefined" && /iphone|ipad|ipod/i.test(navigator.userAgent);
+  const hasClientId = Boolean(getGoogleClientId());
+
+  function handleDriveError(err: unknown, fallback: string) {
+    if (err instanceof DriveAuthError) {
+      setSession(null);
+      setReadingId(null);
+      setError(err.message);
+      return;
+    }
+    setError(err instanceof Error ? err.message : fallback);
+  }
+
+  async function persistLibrary(nextData: LibraryData): Promise<void> {
+    setBooks(nextData.books);
+    setBookmarks(nextData.bookmarks);
+    setSessions(nextData.sessions);
+    libraryRef.current = nextData;
+
+    const task = saveChainRef.current.then(async () => {
+      const curSession = sessionRef.current;
+      const curFolder = folderIdRef.current;
+      if (!curSession || !curFolder) throw new DriveAuthError();
+      setSyncing(true);
+      try {
+        const nextFileId = await saveDriveLibrary(
+          curSession.accessToken,
+          curFolder,
+          libraryFileIdRef.current,
+          nextData,
+        );
+        libraryFileIdRef.current = nextFileId;
+        setLibraryFileId(nextFileId);
+      } finally {
+        setSyncing(false);
+      }
+    });
+    saveChainRef.current = task.catch(() => {});
+    return task;
+  }
+
+  async function loadLibrary(activeSession: DriveSession) {
+    setLoading(true);
+    setError("");
+    try {
+      const [handle, cachedCovers] = await Promise.all([
+        loadDriveLibrary(activeSession.accessToken),
+        loadAllCachedCovers(),
+      ]);
+      setFolderId(handle.folderId);
+      folderIdRef.current = handle.folderId;
+      setLibraryFileId(handle.libraryFileId);
+      libraryFileIdRef.current = handle.libraryFileId;
+      setBooks(handle.data.books);
+      setBookmarks(handle.data.bookmarks);
+      setSessions(handle.data.sessions);
+      setCovers(cachedCovers);
+      if (handle.data.books.length > 0 && !selectedSpineId) {
+        setSelectedSpineId(handle.data.books[0].id);
+      }
+    } catch (err) {
+      handleDriveError(err, "Failed to load library from Google Drive");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    const onInstall = (event: Event) => {
+      event.preventDefault();
+      setInstallPrompt(event as InstallEvent);
+    };
+    window.addEventListener("beforeinstallprompt", onInstall);
+    return () => window.removeEventListener("beforeinstallprompt", onInstall);
+  }, []);
+
+  useEffect(() => {
+    if (session) {
+      void loadLibrary(session);
+    }
+  }, [session?.accessToken]);
+
+  async function handleSignIn() {
+    setSigningIn(true);
+    setError("");
+    try {
+      const nextSession = await signInWithGoogle("select_account");
+      setSession(nextSession);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not sign in with Google");
+    } finally {
+      setSigningIn(false);
+    }
+  }
+
+  async function handleSignOut() {
+    signOutGoogle(session?.accessToken);
+    await clearAllCachedData();
+    setSession(null);
+    setFolderId(null);
+    setLibraryFileId(null);
+    setBooks([]);
+    setBookmarks([]);
+    setSessions([]);
+    setCovers({});
+    setReadingId(null);
+    setTrackingBookId(null);
+    setNotice("");
+    setError("");
+  }
+
+  async function addPdfBooks(files: FileList | File[]) {
+    const curSession = sessionRef.current;
+    const curFolder = folderIdRef.current;
+    if (!curSession || !curFolder) {
+      setError("Sign in to Google Drive first.");
+      return;
+    }
+    const list = Array.from(files).filter(
+      (f) => f.name.toLowerCase().endsWith(".pdf") || f.type === "application/pdf",
+    );
+    if (list.length === 0) {
+      setError("Please select one or more PDF files.");
+      return;
+    }
+    setError("");
+    setNotice("");
+    let addedCount = 0;
+    try {
+      let nextBooks = [...libraryRef.current.books];
+      for (let i = 0; i < list.length; i++) {
+        const file = list[i];
+        const bookId = `book-${crypto.randomUUID().slice(0, 12)}`;
+        setUploading({ label: `${file.name} (${i + 1}/${list.length})`, pct: 20 });
+        const buf = await file.arrayBuffer();
+
+        let exactPages = 0;
+        let coverDataUrl: string | null = null;
+        try {
+          setUploading({ label: `Reading ${file.name}…`, pct: 40 });
+          const doc = await openPdfDocument(buf.slice(0));
+          exactPages = doc.numPages;
+          coverDataUrl = await renderCoverThumbnail(doc);
+          await doc.destroy().catch(() => {});
+        } catch {
+          // Page count & cover can still sync when opened.
+        }
+
+        setUploading({ label: `Uploading ${file.name} to Drive…`, pct: 70 });
+        const driveFileId = await uploadDrivePdf(curSession.accessToken, curFolder, file.name, buf);
+        await putCachedPdf(bookId, buf.slice(0));
+        if (coverDataUrl) {
+          await putCachedCover(bookId, coverDataUrl);
+          setCovers((prev) => ({ ...prev, [bookId]: coverDataUrl! }));
+        }
+
+        const now = Date.now();
+        const newBook: Book = {
+          id: bookId,
+          title: titleFromFileName(file.name),
+          author: "",
+          fileName: file.name,
+          fileSize: file.size,
+          driveFileId,
+          color: pickBookColor(bookId),
+          status: "unread",
+          currentPage: 0,
+          totalPages: exactPages,
+          addedAt: now,
+          startedAt: null,
+          finishedAt: null,
+          lastReadAt: null,
+          rating: null,
+          notes: "",
+        };
+        nextBooks = [newBook, ...nextBooks];
+        addedCount += 1;
+      }
+
+      setUploading({ label: "Syncing library.json…", pct: 95 });
+      await persistLibrary({
+        ...libraryRef.current,
+        books: nextBooks,
+      });
+      if (nextBooks[0]) setSelectedSpineId(nextBooks[0].id);
+      setNotice(
+        addedCount === 1
+          ? `Added "${nextBooks[0].title}" to Google Drive.`
+          : `Added ${addedCount} PDFs to Google Drive.`,
+      );
+    } catch (err) {
+      handleDriveError(err, "Could not upload PDF to Google Drive");
+    } finally {
+      setUploading(null);
+    }
+  }
+
+  async function replaceBookPdf(bookId: string, file: File) {
+    const curSession = sessionRef.current;
+    const curFolder = folderIdRef.current;
+    const existing = libraryRef.current.books.find((b) => b.id === bookId);
+    if (!curSession || !curFolder || !existing) return;
+    if (!file.name.toLowerCase().endsWith(".pdf") && file.type !== "application/pdf") {
+      setError("Please select a PDF file.");
+      return;
+    }
+    setUploading({ label: `Uploading ${file.name}…`, pct: 35 });
+    setError("");
+    setNotice("");
+    try {
+      const buf = await file.arrayBuffer();
+      let exactPages = existing.totalPages;
+      let coverDataUrl: string | null = null;
+      try {
+        const doc = await openPdfDocument(buf.slice(0));
+        exactPages = doc.numPages;
+        coverDataUrl = await renderCoverThumbnail(doc);
+        await doc.destroy().catch(() => {});
+      } catch {}
+
+      setUploading({ label: `Syncing ${file.name} to Drive…`, pct: 75 });
+      const newDriveFileId = await uploadDrivePdf(curSession.accessToken, curFolder, file.name, buf);
+      if (existing.driveFileId) {
+        void deleteDriveFile(curSession.accessToken, existing.driveFileId).catch(() => {});
+      }
+      await putCachedPdf(bookId, buf.slice(0));
+      if (coverDataUrl) {
+        await putCachedCover(bookId, coverDataUrl);
+        setCovers((prev) => ({ ...prev, [bookId]: coverDataUrl! }));
+      }
+      const nextBooks = libraryRef.current.books.map((b) =>
+        b.id === bookId
+          ? { ...b, fileName: file.name, fileSize: file.size, driveFileId: newDriveFileId, totalPages: exactPages }
+          : b,
+      );
+      await persistLibrary({ ...libraryRef.current, books: nextBooks });
+      setNotice(`Replaced PDF with ${file.name} in Google Drive.`);
+    } catch (err) {
+      handleDriveError(err, "Could not replace PDF in Google Drive");
+    } finally {
+      setUploading(null);
+    }
+  }
+
+  async function patchBook(
+    bookId: string,
+    patch: Partial<Pick<Book, "title" | "author" | "status" | "currentPage" | "totalPages" | "rating" | "notes">>,
+  ) {
+    try {
+      const now = Date.now();
+      const nextBooks = libraryRef.current.books.map((b) => {
+        if (b.id !== bookId) return b;
+        const nextCurrent = patch.currentPage !== undefined ? Math.max(0, patch.currentPage) : b.currentPage;
+        const nextTotal = patch.totalPages !== undefined ? Math.max(0, patch.totalPages) : b.totalPages;
+        let nextStatus: BookStatus = patch.status ?? b.status;
+        if (patch.status === undefined && patch.currentPage !== undefined && nextCurrent > 0) {
+          if (nextTotal > 0 && nextCurrent >= nextTotal) nextStatus = "finished";
+          else if (b.status === "unread") nextStatus = "reading";
+        }
+        return {
+          ...b,
+          ...patch,
+          currentPage: nextCurrent,
+          totalPages: nextTotal,
+          status: nextStatus,
+          startedAt: b.startedAt ?? (nextStatus !== "unread" ? now : null),
+          finishedAt: nextStatus === "finished" ? (b.finishedAt ?? now) : null,
+          lastReadAt: patch.currentPage !== undefined ? now : b.lastReadAt,
+        };
+      });
+      await persistLibrary({ ...libraryRef.current, books: nextBooks });
+      setError("");
+    } catch (err) {
+      handleDriveError(err, "Could not save changes to Google Drive");
+    }
+  }
+
+  async function deleteBook(bookId: string) {
+    const existing = libraryRef.current.books.find((b) => b.id === bookId);
+    if (!existing) return;
+    if (!confirm(`Delete "${existing.title}" from OwlBooks and remove its PDF from Google Drive?`)) return;
+    try {
+      const curSession = sessionRef.current;
+      if (curSession && existing.driveFileId) {
+        await deleteDriveFile(curSession.accessToken, existing.driveFileId);
+      }
+      await deleteCachedBook(bookId);
+      setCovers((prev) => {
+        const next = { ...prev };
+        delete next[bookId];
+        return next;
+      });
+      const nextData: LibraryData = {
+        version: 1,
+        books: libraryRef.current.books.filter((b) => b.id !== bookId),
+        bookmarks: libraryRef.current.bookmarks.filter((bm) => bm.bookId !== bookId),
+        sessions: libraryRef.current.sessions.filter((s) => s.bookId !== bookId),
+      };
+      await persistLibrary(nextData);
+      if (trackingBookId === bookId) setTrackingBookId(null);
+      if (readingId === bookId) setReadingId(null);
+      setNotice(`Deleted "${existing.title}".`);
+    } catch (err) {
+      handleDriveError(err, "Could not delete book from Google Drive");
+    }
+  }
+
+  async function loadPdfBytesForReader(book: Book): Promise<ArrayBuffer> {
+    const cached = await getCachedPdf(book.id);
+    if (cached) return cached;
+    const curSession = sessionRef.current;
+    if (!curSession) throw new DriveAuthError();
+    if (!book.driveFileId) throw new Error("No Google Drive PDF linked to this book.");
+    const bytes = await downloadDrivePdf(curSession.accessToken, book.driveFileId);
+    await putCachedPdf(book.id, bytes.slice(0));
+    return bytes;
+  }
+
+  async function addBookmark(bookId: string, page: number, label: string) {
+    const bm: Bookmark = {
+      id: `bm-${crypto.randomUUID().slice(0, 10)}`,
+      bookId,
+      page,
+      label: label.trim() || `Page ${page}`,
+      createdAt: Date.now(),
+    };
+    const nextBookmarks = [...libraryRef.current.bookmarks, bm].sort((a, b) => a.page - b.page);
+    await persistLibrary({ ...libraryRef.current, bookmarks: nextBookmarks });
+  }
+
+  async function deleteBookmark(id: string) {
+    const nextBookmarks = libraryRef.current.bookmarks.filter((b) => b.id !== id);
+    await persistLibrary({ ...libraryRef.current, bookmarks: nextBookmarks });
+  }
+
+  async function logSession(bookId: string, startPage: number, endPage: number, durationSec: number) {
+    const end = Math.max(startPage, endPage);
+    const entry: ReadingSession = {
+      id: `sess-${crypto.randomUUID().slice(0, 10)}`,
+      bookId,
+      date: new Date().toISOString().slice(0, 10),
+      startPage,
+      endPage: end,
+      pagesRead: Math.max(0, end - startPage),
+      durationSec,
+      createdAt: Date.now(),
+    };
+    const nextSessions = [entry, ...libraryRef.current.sessions].slice(0, 300);
+    await persistLibrary({ ...libraryRef.current, sessions: nextSessions });
+  }
+
+  async function deleteSession(id: string) {
+    const nextSessions = libraryRef.current.sessions.filter((s) => s.id !== id);
+    await persistLibrary({ ...libraryRef.current, sessions: nextSessions });
+  }
+
+  const stats = useMemo(() => {
+    const finished = books.filter((b) => b.status === "finished").length;
+    const totalPages = books.reduce((s, b) => s + (b.totalPages || 0), 0);
+    const pagesRead = books.reduce((s, b) => s + (b.status === "finished" ? (b.totalPages || b.currentPage) : b.currentPage), 0);
+    const overallPct = totalPages > 0 ? Math.min(100, Math.round((pagesRead / totalPages) * 100)) : 0;
+    const totalSec = sessions.reduce((s, x) => s + x.durationSec, 0);
+    const today = new Date().toISOString().slice(0, 10);
+    const todayMin = Math.round(sessions.filter((s) => s.date === today).reduce((sum, s) => sum + s.durationSec, 0) / 60);
+    return { finished, totalPages, pagesRead, overallPct, totalSec, todayMin, streak: computeStreak(sessions) };
+  }, [books, sessions]);
+
+  const activeBook = useMemo(() => {
+    const inProgress = books
+      .filter((b) => b.status === "reading")
+      .sort((a, b) => (b.lastReadAt || 0) - (a.lastReadAt || 0));
+    if (inProgress[0]) return inProgress[0];
+    return books.find((b) => b.status === "unread") || books[0] || null;
+  }, [books]);
+
+  const selectedBook = books.find((b) => b.id === selectedSpineId) || books[0] || null;
+  const readingBook = books.find((b) => b.id === readingId) || null;
+  const trackingBook = books.find((b) => b.id === trackingBookId) || null;
+  const bookTitleMap = useMemo(() => new Map(books.map((b) => [b.id, b.title])), [books]);
+
+  if (!session) {
+    return (
+      <main className="wb-auth-wrap">
+        <section className="wb-auth-card" aria-label="Sign in to OwlBooks">
+          <img src="/icon.svg" alt="OwlBooks" className="wb-auth-icon" />
+          <h1 className="wb-brand-title" style={{ marginBottom: 4 }}>OwlBooks</h1>
+          <p className="wb-auth-sub">
+            Universal PDF reader, editorial Book Text mode, and in-browser neural Read Aloud — stored privately in your own Google Drive.
+          </p>
+          <ul className="wb-auth-features">
+            <li>☁️ <strong>Google Drive sync:</strong> PDFs &amp; <code>library.json</code> live in your own <code>OwlBooks/</code> folder.</li>
+            <li>📖 <strong>Book Text &amp; PDF modes:</strong> clean reflowable typography with automatic header/footer removal.</li>
+            <li>🎧 <strong>Neural Read Aloud:</strong> gapless Web Audio voice synthesis with predictive auto-scroll.</li>
+          </ul>
+
+          {!hasClientId && (
+            <div className="wb-banner wb-banner-err" style={{ textAlign: "left", marginBottom: 14 }}>
+              <span><code>VITE_GOOGLE_CLIENT_ID</code> is not configured in this build.</span>
+            </div>
+          )}
+          {error && (
+            <div className="wb-banner wb-banner-err" style={{ textAlign: "left", marginBottom: 14 }}>
+              <span>{error}</span>
+            </div>
+          )}
+
+          <button
+            type="button"
+            className="wb-cta"
+            disabled={signingIn || !hasClientId}
+            onClick={() => void handleSignIn()}
+          >
+            {signingIn ? "Connecting to Google Drive…" : "Sign in with Google Drive"}
+          </button>
+        </section>
+      </main>
+    );
+  }
+
+  if (readingBook) {
+    return (
+      <EditorialReader
+        book={readingBook}
+        bookmarks={bookmarks.filter((bm) => bm.bookId === readingBook.id)}
+        autoSpeak={autoSpeakOnOpen}
+        onLoadPdf={() => loadPdfBytesForReader(readingBook)}
+        onClose={() => {
+          setReadingId(null);
+          setAutoSpeakOnOpen(false);
+        }}
+        onSavePage={(page) => patchBook(readingBook.id, { currentPage: page })}
+        onSyncTotalPages={(totalPages) => patchBook(readingBook.id, { totalPages })}
+        onCoverExtracted={(url) => setCovers((prev) => ({ ...prev, [readingBook.id]: url }))}
+        onAddBookmark={(page, label) => addBookmark(readingBook.id, page, label)}
+        onDeleteBookmark={deleteBookmark}
+        onLogSession={(startPage, endPage, durationSec) => logSession(readingBook.id, startPage, endPage, durationSec)}
+      />
+    );
+  }
+
+  return (
+    <main className="wb-shell">
+      <header className="wb-topbar">
+        <div className="wb-brand">
+          <img src="/icon.svg" alt="" className="wb-brand-icon" />
+          <div>
+            <h1 className="wb-brand-title">OwlBooks</h1>
+          </div>
+        </div>
+        <div className="wb-top-actions">
+          <label className="wb-icon-btn" style={{ cursor: uploading ? "wait" : "pointer", fontWeight: 600 }}>
+            {uploading ? `${uploading.pct}%` : "+ Add PDF"}
+            <input
+              type="file"
+              accept="application/pdf,.pdf"
+              multiple
+              className="wb-hidden-input"
+              disabled={!!uploading}
+              onChange={(e) => {
+                const picked = e.target.files;
+                if (picked && picked.length > 0) void addPdfBooks(picked);
+                e.target.value = "";
+              }}
+            />
+          </label>
+          <button type="button" className="wb-icon-btn" onClick={() => setShowStatsModal(true)} title="Reading stats & journal">
+            📊 Stats
+          </button>
+          <button
+            type="button"
+            className="wb-icon-btn"
+            disabled={loading || syncing}
+            onClick={() => void loadLibrary(session)}
+            title={`Synced with ${session.user.email}`}
+          >
+            {syncing || loading ? "Syncing…" : "↻ Sync"}
+          </button>
+          {!isStandalone && (installPrompt || isIos) && (
+            <button
+              type="button"
+              className="wb-icon-btn"
+              onClick={async () => {
+                if (installPrompt) {
+                  await installPrompt.prompt();
+                  await installPrompt.userChoice;
+                  setInstallPrompt(undefined);
+                } else {
+                  setShowIosInstall((v) => !v);
+                }
+              }}
+            >
+              ⬇ App
+            </button>
+          )}
+          <button
+            type="button"
+            className="wb-icon-btn"
+            onClick={() => void handleSignOut()}
+            title={`Signed in as ${session.user.email}`}
+          >
+            Sign out
+          </button>
+        </div>
+      </header>
+
+      {showIosInstall && (
+        <div className="wb-banner">
+          <span>In Safari, tap <strong>Share</strong> → <strong>Add to Home Screen</strong> to install OwlBooks.</span>
+          <button type="button" className="wb-badge" onClick={() => setShowIosInstall(false)}>×</button>
+        </div>
+      )}
+      {uploading && (
+        <div className="wb-banner">
+          <span>{uploading.label} ({uploading.pct}%)</span>
+        </div>
+      )}
+      {error && (
+        <div className="wb-banner wb-banner-err">
+          <span>{error}</span>
+          <button type="button" className="wb-badge" onClick={() => setError("")}>×</button>
+        </div>
+      )}
+      {notice && (
+        <div className="wb-banner wb-banner-ok">
+          <span>{notice}</span>
+          <button type="button" className="wb-badge" onClick={() => setNotice("")}>×</button>
+        </div>
+      )}
+
+      {activeBook && (
+        <section className="wb-hero" aria-label="Continue reading">
+          <div className="wb-hero-top">
+            <div className="wb-hero-cover">
+              <BookCover book={activeBook} coverUrl={covers[activeBook.id]} index={Math.max(0, books.indexOf(activeBook))} />
+            </div>
+            <div className="wb-hero-info">
+              <div className="wb-kicker">Continue Reading</div>
+              <h2 className="wb-hero-title">{activeBook.title}</h2>
+              <div className="wb-hero-meta">
+                {activeBook.currentPage > 0
+                  ? `Page ${activeBook.currentPage} of ${activeBook.totalPages || "?"}`
+                  : activeBook.author || activeBook.fileName}
+              </div>
+              <div className="wb-progress-track">
+                <div className="wb-progress-fill" style={{ width: `${bookPct(activeBook)}%` }} />
+              </div>
+              <div className="wb-progress-row">
+                <strong>{bookPct(activeBook)}% COMPLETE</strong>
+                <span>{activeBook.totalPages ? `${activeBook.totalPages} pages` : "Google Drive PDF"}</span>
+              </div>
+            </div>
+          </div>
+
+          <div className="wb-hero-cta-row">
+            <button
+              type="button"
+              className="wb-cta"
+              onClick={() => {
+                setAutoSpeakOnOpen(false);
+                setReadingId(activeBook.id);
+              }}
+            >
+              📖 {activeBook.currentPage > 0 ? "Continue Reading" : "Start Reading"}
+            </button>
+            <button
+              type="button"
+              className="wb-cta wb-cta-audio"
+              onClick={() => {
+                setAutoSpeakOnOpen(true);
+                setReadingId(activeBook.id);
+              }}
+              title="Open and start Read Aloud"
+            >
+              🎧 Read Aloud
+            </button>
+          </div>
+        </section>
+      )}
+
+      {books.length > 0 && (
+        <section className="wb-series-card" aria-label="Library progress">
+          <div className="wb-series-head">
+            <span>Library Progress</span>
+            <span className="wb-user-pill">{session.user.email}</span>
+          </div>
+          <div className="wb-series-segments">
+            {books.slice(0, 12).map((b) => {
+              const p = bookPct(b);
+              return (
+                <div key={b.id} className="wb-seg" title={`${b.title}: ${p}%`}>
+                  <div className="wb-seg-fill" style={{ width: `${p}%` }} />
+                </div>
+              );
+            })}
+          </div>
+          <div className="wb-series-foot">
+            <strong>{stats.finished} / {books.length}</strong> finished · {stats.pagesRead.toLocaleString()} pages read · {stats.overallPct}% overall
+          </div>
+        </section>
+      )}
+
+      <div className="wb-section-bar">
+        <h2 className="wb-section-title">Your Books ({books.length})</h2>
+        {books.length > 0 && (
+          <div className="wb-segmented" role="tablist" aria-label="Library view">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={shelfView === "covers"}
+              className={shelfView === "covers" ? "active" : ""}
+              onClick={() => setShelfView("covers")}
+            >
+              Covers
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={shelfView === "spines"}
+              className={shelfView === "spines" ? "active" : ""}
+              onClick={() => setShelfView("spines")}
+            >
+              Spines
+            </button>
+          </div>
+        )}
+      </div>
+
+      {loading ? (
+        <p style={{ color: "var(--muted)", fontFamily: "var(--serif)" }}>Loading your Google Drive library…</p>
+      ) : books.length === 0 ? (
+        <section className="wb-empty-shelf" aria-label="Empty library">
+          <h3>Your OwlBooks shelf is empty</h3>
+          <p>Add any PDF to upload it to your Google Drive <code>OwlBooks/</code> folder and start reading or listening.</p>
+          <label className="wb-cta" style={{ display: "inline-flex", width: "auto", padding: "12px 24px", cursor: "pointer" }}>
+            {uploading ? `Uploading ${uploading.pct}%…` : "+ Add Your First PDF"}
+            <input
+              type="file"
+              accept="application/pdf,.pdf"
+              multiple
+              className="wb-hidden-input"
+              disabled={!!uploading}
+              onChange={(e) => {
+                const picked = e.target.files;
+                if (picked && picked.length > 0) void addPdfBooks(picked);
+                e.target.value = "";
+              }}
+            />
+          </label>
+        </section>
+      ) : shelfView === "covers" ? (
+        <section className="wb-covers-grid" aria-label="Book covers">
+          {books.map((book, idx) => {
+            const pct = bookPct(book);
+            return (
+              <article key={book.id} className="wb-cover-card">
+                <button
+                  type="button"
+                  className="wb-cover-frame"
+                  onClick={() => {
+                    setAutoSpeakOnOpen(false);
+                    setReadingId(book.id);
+                  }}
+                >
+                  <BookCover book={book} coverUrl={covers[book.id]} index={idx} />
+                </button>
+                <div>
+                  <div className="wb-cover-kicker">
+                    {book.totalPages ? `${book.totalPages} PAGES` : "PDF"}{book.author ? ` · ${book.author}` : ""}
+                  </div>
+                  <h3 className="wb-cover-title">{book.title}</h3>
+                </div>
+                <div className="wb-cover-foot">
+                  <span>{book.status === "reading" ? `${pct}% · p.${book.currentPage}` : book.status}</span>
+                  <div style={{ display: "flex", gap: 5 }}>
+                    <button
+                      type="button"
+                      className="wb-badge wb-badge-offline"
+                      onClick={() => {
+                        setAutoSpeakOnOpen(false);
+                        setReadingId(book.id);
+                      }}
+                    >
+                      ☁ Drive
+                    </button>
+                    <button type="button" className="wb-badge" onClick={() => setTrackingBookId(book.id)} aria-label={`Edit ${book.title}`}>
+                      •••
+                    </button>
+                  </div>
+                </div>
+              </article>
+            );
+          })}
+        </section>
+      ) : (
+        <>
+          <section className="wb-shelf-card" aria-label="Book spines shelf">
+            <div className="wb-spines-row">
+              {books.map((book, idx) => {
+                const isSelected = selectedBook?.id === book.id;
+                const heightPct = 86 + ((idx * 5) % 13);
+                return (
+                  <button
+                    key={book.id}
+                    type="button"
+                    className={`wb-spine ${isSelected ? "selected" : ""}`}
+                    style={{
+                      background: book.color || pickBookColor(book.id),
+                      height: `${heightPct}%`,
+                    }}
+                    onClick={() => setSelectedSpineId(book.id)}
+                    aria-pressed={isSelected}
+                  >
+                    <span className="wb-spine-band" />
+                    <span className="wb-spine-roman">{idx + 1}</span>
+                    <span className="wb-spine-title">{book.title}</span>
+                    <span className="wb-spine-band" />
+                  </button>
+                );
+              })}
+            </div>
+            <div className="wb-wood-ledge" />
+          </section>
+
+          {selectedBook && (
+            <section className="wb-selected-card" aria-label="Selected book">
+              <div className="wb-hero-top">
+                <div className="wb-hero-cover">
+                  <BookCover book={selectedBook} coverUrl={covers[selectedBook.id]} index={Math.max(0, books.indexOf(selectedBook))} />
+                </div>
+                <div className="wb-hero-info">
+                  <div className="wb-kicker">
+                    {selectedBook.totalPages ? `${selectedBook.totalPages} PAGES` : "GOOGLE DRIVE PDF"} · {bookPct(selectedBook)}%
+                  </div>
+                  <h3 className="wb-hero-title" style={{ textTransform: "none", fontSize: "1.18rem" }}>
+                    {selectedBook.title}
+                  </h3>
+                  <p className="wb-selected-synopsis">
+                    {selectedBook.notes || selectedBook.author || selectedBook.fileName}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="wb-cta"
+                onClick={() => {
+                  setAutoSpeakOnOpen(false);
+                  setReadingId(selectedBook.id);
+                }}
+              >
+                📖 Open Book {selectedBook.currentPage > 0 ? `(p. ${selectedBook.currentPage})` : ""}
+              </button>
+              <div className="wb-action-row">
+                <button type="button" className="wb-pill-btn" onClick={() => setTrackingBookId(selectedBook.id)}>
+                  Edit &amp; Notes
+                </button>
+                <button
+                  type="button"
+                  className="wb-pill-btn"
+                  onClick={() => {
+                    setAutoSpeakOnOpen(true);
+                    setReadingId(selectedBook.id);
+                  }}
+                >
+                  🎧 Read Aloud
+                </button>
+              </div>
+            </section>
+          )}
+        </>
+      )}
+
+      {showStatsModal && (
+        <div className="wb-backdrop" onClick={() => setShowStatsModal(false)}>
+          <div className="wb-modal" role="dialog" aria-modal="true" aria-label="Reading stats and journal" onClick={(e) => e.stopPropagation()}>
+            <div className="wb-modal-head">
+              <h2 className="wb-modal-title">Reading Stats &amp; Journal</h2>
+              <button type="button" className="wb-close-circle" onClick={() => setShowStatsModal(false)} aria-label="Close">×</button>
+            </div>
+
+            <div className="wb-stats-grid">
+              <div className="wb-stat-tile">
+                <div className="wb-stat-num">{stats.finished} / {books.length}</div>
+                <div className="wb-stat-lbl">Books finished</div>
+              </div>
+              <div className="wb-stat-tile">
+                <div className="wb-stat-num">{stats.pagesRead.toLocaleString()}</div>
+                <div className="wb-stat-lbl">Pages read of {stats.totalPages.toLocaleString()}</div>
+              </div>
+              <div className="wb-stat-tile">
+                <div className="wb-stat-num">{stats.streak}d</div>
+                <div className="wb-stat-lbl">Reading streak</div>
+              </div>
+              <div className="wb-stat-tile">
+                <div className="wb-stat-num">{formatDuration(stats.totalSec)}</div>
+                <div className="wb-stat-lbl">Time logged</div>
+              </div>
+            </div>
+
+            <div className="wb-goal-card">
+              <div className="wb-goal-head">
+                <span>Daily reading goal</span>
+                <strong style={{ color: "var(--crimson)" }}>{stats.todayMin} / {dailyGoalMin} min today</strong>
+              </div>
+              <div className="wb-progress-track" style={{ height: 6 }}>
+                <div className="wb-progress-fill" style={{ width: `${Math.min(100, Math.round((stats.todayMin / dailyGoalMin) * 100))}%` }} />
+              </div>
+              <div className="wb-goal-pills">
+                {[15, 25, 45, 60].map((mins) => (
+                  <button
+                    key={mins}
+                    type="button"
+                    className={`wb-goal-pill ${dailyGoalMin === mins ? "active" : ""}`}
+                    onClick={() => {
+                      setDailyGoalMin(mins);
+                      try { localStorage.setItem(GOAL_STORAGE_KEY, String(mins)); } catch { /* ignore */ }
+                    }}
+                  >
+                    {mins}m
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="wb-journal-list">
+              <div className="wb-kicker" style={{ marginBottom: 4 }}>Progress by book</div>
+              {books.map((b, idx) => (
+                <div key={b.id} className="wb-journal-row">
+                  <span>{idx + 1}. {b.title}</span>
+                  <strong>{bookPct(b)}%</strong>
+                </div>
+              ))}
+            </div>
+
+            {sessions.length > 0 && (
+              <div className="wb-journal-list" style={{ marginTop: 14 }}>
+                <div className="wb-kicker" style={{ marginBottom: 4 }}>Reading Log</div>
+                {sessions.slice(0, 12).map((s) => (
+                  <div key={s.id} className="wb-journal-row">
+                    <span>
+                      <strong>{bookTitleMap.get(s.bookId) || s.bookId}</strong> · p.{s.startPage}–{s.endPage} ({s.date})
+                    </span>
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      {formatDuration(s.durationSec)}
+                      <button type="button" className="wb-badge" onClick={() => void deleteSession(s.id)} aria-label="Delete session">×</button>
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {trackingBook && (
+        <TrackBookModal
+          book={trackingBook}
+          bookmarks={bookmarks.filter((bm) => bm.bookId === trackingBook.id)}
+          uploadingPct={uploading ? uploading.pct : null}
+          onClose={() => setTrackingBookId(null)}
+          onSave={(patch) => patchBook(trackingBook.id, patch)}
+          onReplacePdf={(file) => replaceBookPdf(trackingBook.id, file)}
+          onDeleteBook={() => deleteBook(trackingBook.id)}
+          onDeleteBookmark={deleteBookmark}
+          onOpenReader={() => {
+            setTrackingBookId(null);
+            setAutoSpeakOnOpen(false);
+            setReadingId(trackingBook.id);
+          }}
+        />
+      )}
+    </main>
+  );
+}
+
+function TrackBookModal({
+  book,
+  bookmarks,
+  uploadingPct,
+  onClose,
+  onSave,
+  onReplacePdf,
+  onDeleteBook,
+  onDeleteBookmark,
+  onOpenReader,
+}: {
+  book: Book;
+  bookmarks: Bookmark[];
+  uploadingPct: number | null;
+  onClose(): void;
+  onSave(patch: Partial<Pick<Book, "title" | "author" | "status" | "currentPage" | "totalPages" | "rating" | "notes">>): Promise<void>;
+  onReplacePdf(file: File): Promise<void>;
+  onDeleteBook(): Promise<void>;
+  onDeleteBookmark(id: string): Promise<void>;
+  onOpenReader(): void;
+}) {
+  const [title, setTitle] = useState(book.title);
+  const [author, setAuthor] = useState(book.author);
+  const [status, setStatus] = useState<BookStatus>(book.status);
+  const [currentPage, setCurrentPage] = useState(String(book.currentPage));
+  const [totalPages, setTotalPages] = useState(String(book.totalPages));
+  const [rating, setRating] = useState<number | null>(book.rating);
+  const [notes, setNotes] = useState(book.notes);
+  const [saving, setSaving] = useState(false);
+
+  return (
+    <div className="wb-backdrop" onClick={onClose}>
+      <div className="wb-modal" role="dialog" aria-modal="true" aria-label={book.title} onClick={(e) => e.stopPropagation()}>
+        <div className="wb-modal-head">
+          <h2 className="wb-modal-title">{book.title}</h2>
+          <button type="button" className="wb-close-circle" onClick={onClose} aria-label="Close">×</button>
+        </div>
+
+        <div className="wb-field-row">
+          <label className="wb-field">
+            Title
+            <input type="text" value={title} onChange={(e) => setTitle(e.target.value)} />
+          </label>
+          <label className="wb-field">
+            Author
+            <input type="text" value={author} onChange={(e) => setAuthor(e.target.value)} placeholder="Optional" />
+          </label>
+        </div>
+
+        <div className="wb-field-row">
+          <label className="wb-field">
+            Status
+            <select value={status} onChange={(e) => setStatus(e.target.value as BookStatus)}>
+              <option value="unread">Unread</option>
+              <option value="reading">Reading</option>
+              <option value="finished">Finished</option>
+            </select>
+          </label>
+          <div className="wb-field">
+            Rating
+            <div className="wb-stars">
+              {[1, 2, 3, 4, 5].map((star) => (
+                <button
+                  key={star}
+                  type="button"
+                  className={`wb-star ${(rating || 0) >= star ? "active" : ""}`}
+                  onClick={() => setRating(rating === star ? null : star)}
+                >
+                  ★
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <div className="wb-field-row">
+          <label className="wb-field">
+            Current page
+            <input type="number" min={0} max={20000} value={currentPage} onChange={(e) => setCurrentPage(e.target.value)} />
+          </label>
+          <label className="wb-field">
+            Total pages
+            <input type="number" min={0} max={20000} value={totalPages} onChange={(e) => setTotalPages(e.target.value)} />
+          </label>
+        </div>
+
+        <label className="wb-field">
+          Reading notes
+          <textarea rows={3} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Favorite quotes, chapter notes…" />
+        </label>
+
+        {bookmarks.length > 0 && (
+          <div style={{ marginBottom: 12 }}>
+            <div className="wb-kicker" style={{ marginBottom: 6 }}>Bookmarks</div>
+            {bookmarks.map((bm) => (
+              <div key={bm.id} className="wb-bookmark-item">
+                <span><strong>p. {bm.page}</strong> — {bm.label}</span>
+                <div style={{ display: "flex", gap: 6 }}>
+                  <button
+                    type="button"
+                    className="wb-badge"
+                    onClick={async () => {
+                      await onSave({ currentPage: bm.page });
+                      onOpenReader();
+                    }}
+                  >
+                    Open
+                  </button>
+                  <button type="button" className="wb-badge" onClick={() => void onDeleteBookmark(bm.id)}>×</button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <div className="wb-action-row">
+          <button
+            type="button"
+            className="wb-pill-btn wb-pill-btn-crimson"
+            disabled={saving}
+            onClick={async () => {
+              setSaving(true);
+              try {
+                await onSave({
+                  title: title.trim() || book.title,
+                  author: author.trim(),
+                  status,
+                  currentPage: Math.max(0, Number.parseInt(currentPage, 10) || 0),
+                  totalPages: Math.max(0, Number.parseInt(totalPages, 10) || 0),
+                  rating,
+                  notes,
+                });
+                onClose();
+              } finally {
+                setSaving(false);
+              }
+            }}
+          >
+            {saving ? "Saving…" : "Save Changes"}
+          </button>
+          <label className="wb-pill-btn">
+            {uploadingPct !== null ? `Uploading ${uploadingPct}%…` : "Replace PDF"}
+            <input
+              type="file"
+              accept="application/pdf,.pdf"
+              className="wb-hidden-input"
+              disabled={uploadingPct !== null}
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.target.value = "";
+                if (file) void onReplacePdf(file);
+              }}
+            />
+          </label>
+          <button type="button" className="wb-pill-btn" style={{ color: "var(--crimson)" }} onClick={() => void onDeleteBook()}>
+            Delete Book
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+createRoot(document.getElementById("root")!).render(
+  <React.StrictMode>
+    <BooksApp />
+  </React.StrictMode>,
+);

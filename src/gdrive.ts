@@ -1,0 +1,386 @@
+// Google Identity Services (GIS) OAuth2 + Google Drive v3 storage for OwlBooks.
+// Stores library.json and uploaded PDFs inside the user's own "OwlBooks" Google Drive folder.
+
+const GIS_SCRIPT_URL = "https://accounts.google.com/gsi/client";
+const DRIVE_API = "https://www.googleapis.com/drive/v3";
+const DRIVE_UPLOAD_API = "https://www.googleapis.com/upload/drive/v3";
+const DRIVE_SCOPES = [
+  "https://www.googleapis.com/auth/drive.file",
+  "https://www.googleapis.com/auth/userinfo.email",
+  "https://www.googleapis.com/auth/userinfo.profile",
+].join(" ");
+
+const FOLDER_NAME = "OwlBooks";
+const LIBRARY_FILE_NAME = "library.json";
+const SESSION_KEY = "owlbooks-gdrive-session";
+
+export type BookStatus = "unread" | "reading" | "finished";
+
+export type Book = {
+  id: string;
+  title: string;
+  author: string;
+  fileName: string;
+  fileSize: number;
+  driveFileId: string;
+  color: string;
+  status: BookStatus;
+  currentPage: number;
+  totalPages: number;
+  addedAt: number;
+  startedAt: number | null;
+  finishedAt: number | null;
+  lastReadAt: number | null;
+  rating: number | null;
+  notes: string;
+};
+
+export type Bookmark = {
+  id: string;
+  bookId: string;
+  page: number;
+  label: string;
+  createdAt: number;
+};
+
+export type ReadingSession = {
+  id: string;
+  bookId: string;
+  date: string;
+  startPage: number;
+  endPage: number;
+  pagesRead: number;
+  durationSec: number;
+  createdAt: number;
+};
+
+export type LibraryData = {
+  version: 1;
+  books: Book[];
+  bookmarks: Bookmark[];
+  sessions: ReadingSession[];
+};
+
+export type GoogleUser = {
+  email: string;
+  name: string;
+  picture?: string;
+};
+
+export type DriveSession = {
+  accessToken: string;
+  expiresAt: number;
+  user: GoogleUser;
+};
+
+export type DriveLibraryHandle = {
+  folderId: string;
+  libraryFileId: string | null;
+  data: LibraryData;
+};
+
+export class DriveAuthError extends Error {
+  constructor(message = "Google Drive session expired. Please sign in again.") {
+    super(message);
+    this.name = "DriveAuthError";
+  }
+}
+
+type TokenResponse = {
+  access_token?: string;
+  expires_in?: number;
+  error?: string;
+  error_description?: string;
+};
+
+type TokenClient = {
+  requestAccessToken(opts?: { prompt?: string }): void;
+};
+
+declare global {
+  interface Window {
+    google?: {
+      accounts?: {
+        oauth2?: {
+          initTokenClient(config: {
+            client_id: string;
+            scope: string;
+            callback: (resp: TokenResponse) => void;
+            error_callback?: (err: { type?: string; message?: string }) => void;
+          }): TokenClient;
+          revoke(token: string, done?: () => void): void;
+        };
+      };
+    };
+  }
+}
+
+export function getGoogleClientId(): string {
+  return (import.meta.env.VITE_GOOGLE_CLIENT_ID || "").trim();
+}
+
+let gisLoadPromise: Promise<void> | null = null;
+
+function loadGisScript(): Promise<void> {
+  if (typeof window === "undefined") return Promise.reject(new Error("Browser required"));
+  if (window.google?.accounts?.oauth2) return Promise.resolve();
+  if (!gisLoadPromise) {
+    gisLoadPromise = new Promise<void>((resolve, reject) => {
+      const existing = document.querySelector<HTMLScriptElement>(`script[src="${GIS_SCRIPT_URL}"]`);
+      if (existing) {
+        existing.addEventListener("load", () => resolve(), { once: true });
+        existing.addEventListener("error", () => reject(new Error("Failed to load Google Sign-In script")), { once: true });
+        return;
+      }
+      const script = document.createElement("script");
+      script.src = GIS_SCRIPT_URL;
+      script.async = true;
+      script.defer = true;
+      script.onload = () => resolve();
+      script.onerror = () => {
+        gisLoadPromise = null;
+        reject(new Error("Failed to load Google Sign-In script"));
+      };
+      document.head.appendChild(script);
+    });
+  }
+  return gisLoadPromise;
+}
+
+export function loadSavedSession(): DriveSession | null {
+  try {
+    const raw = sessionStorage.getItem(SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as DriveSession;
+    if (!parsed?.accessToken || !parsed.expiresAt || parsed.expiresAt <= Date.now() + 30_000) {
+      sessionStorage.removeItem(SESSION_KEY);
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function saveSession(session: DriveSession | null) {
+  try {
+    if (session) sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
+    else sessionStorage.removeItem(SESSION_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+async function fetchUserInfo(accessToken: string): Promise<GoogleUser> {
+  const res = await fetch("https://www.googleapis.com/oauth2/v3/userinfo", {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  if (!res.ok) {
+    return { email: "Google Drive", name: "Reader" };
+  }
+  const data = (await res.json()) as { email?: string; name?: string; picture?: string };
+  return {
+    email: data.email || "Google Drive",
+    name: data.name || data.email || "Reader",
+    picture: data.picture,
+  };
+}
+
+export async function signInWithGoogle(prompt: "" | "consent" | "select_account" = "select_account"): Promise<DriveSession> {
+  const clientId = getGoogleClientId();
+  if (!clientId) {
+    throw new Error("Missing VITE_GOOGLE_CLIENT_ID. Configure it in Cloudflare Pages/Workers build environment variables.");
+  }
+  await loadGisScript();
+  const oauth2 = window.google?.accounts?.oauth2;
+  if (!oauth2) throw new Error("Google Identity Services did not initialize.");
+
+  const tokenResp = await new Promise<TokenResponse>((resolve, reject) => {
+    const client = oauth2.initTokenClient({
+      client_id: clientId,
+      scope: DRIVE_SCOPES,
+      callback: (resp) => {
+        if (resp.error) reject(new Error(resp.error_description || resp.error));
+        else resolve(resp);
+      },
+      error_callback: (err) => {
+        reject(new Error(err?.message || (err?.type === "popup_closed" ? "Sign-in window was closed." : "Google Sign-In failed.")));
+      },
+    });
+    client.requestAccessToken({ prompt });
+  });
+
+  if (!tokenResp.access_token) throw new Error("Google did not return an access token.");
+  const expiresInSec = Number(tokenResp.expires_in) || 3500;
+  const user = await fetchUserInfo(tokenResp.access_token);
+  const session: DriveSession = {
+    accessToken: tokenResp.access_token,
+    expiresAt: Date.now() + expiresInSec * 1000,
+    user,
+  };
+  saveSession(session);
+  return session;
+}
+
+export function signOutGoogle(accessToken?: string | null): void {
+  saveSession(null);
+  if (accessToken && window.google?.accounts?.oauth2) {
+    try {
+      window.google.accounts.oauth2.revoke(accessToken);
+    } catch {
+      // Ignore revoke errors
+    }
+  }
+}
+
+async function driveFetch(token: string, url: string, init?: RequestInit): Promise<Response> {
+  const res = await fetch(url, {
+    ...init,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      ...(init?.headers || {}),
+    },
+  });
+  if (res.status === 401) {
+    saveSession(null);
+    throw new DriveAuthError();
+  }
+  return res;
+}
+
+function emptyLibrary(): LibraryData {
+  return { version: 1, books: [], bookmarks: [], sessions: [] };
+}
+
+function normalizeLibrary(raw: unknown): LibraryData {
+  if (!raw || typeof raw !== "object") return emptyLibrary();
+  const obj = raw as Partial<LibraryData>;
+  return {
+    version: 1,
+    books: Array.isArray(obj.books) ? obj.books : [],
+    bookmarks: Array.isArray(obj.bookmarks) ? obj.bookmarks : [],
+    sessions: Array.isArray(obj.sessions) ? obj.sessions : [],
+  };
+}
+
+async function ensureAppFolder(token: string): Promise<string> {
+  const q = encodeURIComponent(
+    `name='${FOLDER_NAME}' and mimeType='application/vnd.google-apps.folder' and trashed=false`,
+  );
+  const listRes = await driveFetch(token, `${DRIVE_API}/files?q=${q}&fields=files(id,name)&spaces=drive`);
+  if (!listRes.ok) throw new Error(`Drive folder lookup failed (${listRes.status})`);
+  const listed = (await listRes.json()) as { files?: Array<{ id: string }> };
+  if (listed.files && listed.files.length > 0) return listed.files[0].id;
+
+  const createRes = await driveFetch(token, `${DRIVE_API}/files?fields=id`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      name: FOLDER_NAME,
+      mimeType: "application/vnd.google-apps.folder",
+    }),
+  });
+  if (!createRes.ok) throw new Error(`Could not create ${FOLDER_NAME} folder (${createRes.status})`);
+  const created = (await createRes.json()) as { id: string };
+  return created.id;
+}
+
+export async function loadDriveLibrary(token: string): Promise<DriveLibraryHandle> {
+  const folderId = await ensureAppFolder(token);
+  const q = encodeURIComponent(
+    `name='${LIBRARY_FILE_NAME}' and '${folderId}' in parents and trashed=false`,
+  );
+  const listRes = await driveFetch(token, `${DRIVE_API}/files?q=${q}&fields=files(id,name)&spaces=drive`);
+  if (!listRes.ok) throw new Error(`Drive library lookup failed (${listRes.status})`);
+  const listed = (await listRes.json()) as { files?: Array<{ id: string }> };
+  const fileId = listed.files?.[0]?.id ?? null;
+  if (!fileId) {
+    return { folderId, libraryFileId: null, data: emptyLibrary() };
+  }
+
+  const dlRes = await driveFetch(token, `${DRIVE_API}/files/${encodeURIComponent(fileId)}?alt=media`);
+  if (!dlRes.ok) throw new Error(`Could not download library.json (${dlRes.status})`);
+  const json = await dlRes.json().catch(() => null);
+  return { folderId, libraryFileId: fileId, data: normalizeLibrary(json) };
+}
+
+function buildMultipartBody(
+  metadata: Record<string, unknown>,
+  contentType: string,
+  payload: Uint8Array,
+): { body: Blob; boundary: string } {
+  const boundary = `owlbooks_${crypto.randomUUID().replace(/-/g, "")}`;
+  const head =
+    `--${boundary}\r\n` +
+    `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
+    `${JSON.stringify(metadata)}\r\n` +
+    `--${boundary}\r\n` +
+    `Content-Type: ${contentType}\r\n\r\n`;
+  const tail = `\r\n--${boundary}--`;
+  const bytes = new Uint8Array(payload.byteLength);
+  bytes.set(payload);
+  return {
+    boundary,
+    body: new Blob([head, bytes, tail], { type: `multipart/related; boundary=${boundary}` }),
+  };
+}
+
+export async function saveDriveLibrary(
+  token: string,
+  folderId: string,
+  libraryFileId: string | null,
+  data: LibraryData,
+): Promise<string> {
+  const payload = new TextEncoder().encode(JSON.stringify(data, null, 2));
+  const metadata = libraryFileId
+    ? { name: LIBRARY_FILE_NAME, mimeType: "application/json" }
+    : { name: LIBRARY_FILE_NAME, mimeType: "application/json", parents: [folderId] };
+  const { body, boundary } = buildMultipartBody(metadata, "application/json", payload);
+  const url = libraryFileId
+    ? `${DRIVE_UPLOAD_API}/files/${encodeURIComponent(libraryFileId)}?uploadType=multipart&fields=id`
+    : `${DRIVE_UPLOAD_API}/files?uploadType=multipart&fields=id`;
+  const res = await driveFetch(token, url, {
+    method: libraryFileId ? "PATCH" : "POST",
+    headers: { "Content-Type": `multipart/related; boundary=${boundary}` },
+    body,
+  });
+  if (!res.ok) throw new Error(`Could not save library.json (${res.status})`);
+  const saved = (await res.json()) as { id: string };
+  return saved.id;
+}
+
+export async function uploadDrivePdf(
+  token: string,
+  folderId: string,
+  fileName: string,
+  bytes: ArrayBuffer,
+): Promise<string> {
+  const { body, boundary } = buildMultipartBody(
+    { name: fileName, mimeType: "application/pdf", parents: [folderId] },
+    "application/pdf",
+    new Uint8Array(bytes),
+  );
+  const res = await driveFetch(token, `${DRIVE_UPLOAD_API}/files?uploadType=multipart&fields=id`, {
+    method: "POST",
+    headers: { "Content-Type": `multipart/related; boundary=${boundary}` },
+    body,
+  });
+  if (!res.ok) throw new Error(`Could not upload PDF to Google Drive (${res.status})`);
+  const uploaded = (await res.json()) as { id: string };
+  return uploaded.id;
+}
+
+export async function downloadDrivePdf(token: string, driveFileId: string): Promise<ArrayBuffer> {
+  const res = await driveFetch(token, `${DRIVE_API}/files/${encodeURIComponent(driveFileId)}?alt=media`);
+  if (!res.ok) throw new Error(`Could not download PDF from Google Drive (${res.status})`);
+  return res.arrayBuffer();
+}
+
+export async function deleteDriveFile(token: string, driveFileId: string): Promise<void> {
+  const res = await driveFetch(token, `${DRIVE_API}/files/${encodeURIComponent(driveFileId)}`, {
+    method: "DELETE",
+  });
+  if (!res.ok && res.status !== 404) {
+    throw new Error(`Could not delete file from Google Drive (${res.status})`);
+  }
+}
