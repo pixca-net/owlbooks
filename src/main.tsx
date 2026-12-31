@@ -38,7 +38,16 @@ import {
   type ReadingSession,
 } from "./gdrive";
 import { EditorialReader } from "./reader";
-import { CURATED_NEURAL_VOICES, DEFAULT_NEURAL_VOICE_URI, listCachedNeuralVoices, toNeuralVoiceURI, VOICE_STORAGE_KEY } from "./tts";
+import {
+  CURATED_NEURAL_VOICES,
+  DEFAULT_NEURAL_VOICE_URI,
+  downloadNeuralVoice,
+  getNeuralVoiceId,
+  listCachedNeuralVoices,
+  removeCachedNeuralVoice,
+  toNeuralVoiceURI,
+  VOICE_STORAGE_KEY,
+} from "./tts";
 import {
   IconBook,
   IconChart,
@@ -152,8 +161,8 @@ function BooksApp() {
   const [trackingBookId, setTrackingBookId] = useState<string | null>(null);
   const [showStatsModal, setShowStatsModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
-  const [cachedNeuralVoices, setCachedNeuralVoices] = useState<Set<string>>(() => new Set());
-  const [selectedVoiceURI, setSelectedVoiceURI] = useState(() => {
+  const [readerVoiceURI, setReaderVoiceURI] = useState<string>();
+  const [defaultVoiceURI, setDefaultVoiceURI] = useState(() => {
     try {
       const saved = localStorage.getItem(VOICE_STORAGE_KEY);
       if (saved && CURATED_NEURAL_VOICES.some((voice) => toNeuralVoiceURI(voice.id) === saved)) return saved;
@@ -206,6 +215,7 @@ function BooksApp() {
     setFolderId(null);
     setLibraryFileId(null);
     setReadingId(null);
+    setReaderVoiceURI(undefined);
     setTrackingBookId(null);
     applyLibrary(local);
     setCovers({});
@@ -438,15 +448,6 @@ function BooksApp() {
     // Refreshes rotate the token, not the account or the loaded library.
     if (signedIn && sessionRef.current) void loadLibrary(sessionRef.current);
   }, [signedIn]);
-
-  useEffect(() => {
-    if (!showSettingsModal) return;
-    let cancelled = false;
-    void listCachedNeuralVoices().then((cached) => {
-      if (!cancelled) setCachedNeuralVoices(cached);
-    });
-    return () => { cancelled = true; };
-  }, [showSettingsModal]);
 
   async function handleSignIn() {
     if (signingIn || uploading || sessionRef.current || !hasClientId) return;
@@ -921,22 +922,12 @@ function BooksApp() {
           )}
         </div>
 
-        <label className="wb-field">
-          Read Aloud voice
-          <select value={selectedVoiceURI} onChange={(e) => {
-            const uri = e.target.value;
-            setSelectedVoiceURI(uri);
-            try { localStorage.setItem(VOICE_STORAGE_KEY, uri); } catch {}
-          }}>
-            {CURATED_NEURAL_VOICES.map((voice) => (
-              <option key={voice.id} value={toNeuralVoiceURI(voice.id)}>
-                {voice.label}{cachedNeuralVoices.has(voice.id) ? " ✓ Cached" : ""}
-              </option>
-            ))}
-          </select>
-        </label>
+        <DefaultVoiceSettings value={defaultVoiceURI} onChange={(uri) => {
+          setDefaultVoiceURI(uri);
+          try { localStorage.setItem(VOICE_STORAGE_KEY, uri); } catch {}
+        }} />
 
-        {!readingBook && <div className="wb-settings-actions">
+        <div className="wb-settings-actions">
           <button
             type="button"
             className="wb-pill-btn wb-tabular"
@@ -984,39 +975,37 @@ function BooksApp() {
             <IconDownload size={15} />
             <span>{isStandalone ? "Installed" : "Install App"}</span>
           </button>
-        </div>}
+        </div>
       </div>
     </div>
   );
 
   if (readingBook) {
     return (
-      <>
-        <EditorialReader
-          book={readingBook}
-          bookmarks={bookmarks.filter((bm) => bm.bookId === readingBook.id)}
-          autoSpeak={autoSpeakOnOpen}
-          selectedVoiceURI={selectedVoiceURI}
-          onOpenSettings={() => setShowSettingsModal(true)}
-          onLoadPdf={() => loadPdfBytesForReader(readingBook)}
-          onClose={() => {
-            setReadingId(null);
-            setAutoSpeakOnOpen(false);
-          }}
-          onSavePage={(page) => patchBook(readingBook.id, { currentPage: page })}
-          onSyncTotalPages={(totalPages) => patchBook(readingBook.id, { totalPages })}
-          onCoverExtracted={(url) => {
-            setCovers((prev) => ({ ...prev, [readingBook.id]: url }));
-            if (!readingBook.coverDataUrl) {
-              void patchBook(readingBook.id, { coverDataUrl: url });
-            }
-          }}
-          onAddBookmark={(page, label) => addBookmark(readingBook.id, page, label)}
-          onDeleteBookmark={deleteBookmark}
-          onLogSession={(startPage, endPage, durationSec) => logSession(readingBook.id, startPage, endPage, durationSec)}
-        />
-        {settingsModal}
-      </>
+      <EditorialReader
+        book={readingBook}
+        bookmarks={bookmarks.filter((bm) => bm.bookId === readingBook.id)}
+        autoSpeak={autoSpeakOnOpen}
+        selectedVoiceURI={readerVoiceURI ?? defaultVoiceURI}
+        onSelectVoice={setReaderVoiceURI}
+        onLoadPdf={() => loadPdfBytesForReader(readingBook)}
+        onClose={() => {
+          setReadingId(null);
+          setReaderVoiceURI(undefined);
+          setAutoSpeakOnOpen(false);
+        }}
+        onSavePage={(page) => patchBook(readingBook.id, { currentPage: page })}
+        onSyncTotalPages={(totalPages) => patchBook(readingBook.id, { totalPages })}
+        onCoverExtracted={(url) => {
+          setCovers((prev) => ({ ...prev, [readingBook.id]: url }));
+          if (!readingBook.coverDataUrl) {
+            void patchBook(readingBook.id, { coverDataUrl: url });
+          }
+        }}
+        onAddBookmark={(page, label) => addBookmark(readingBook.id, page, label)}
+        onDeleteBookmark={deleteBookmark}
+        onLogSession={(startPage, endPage, durationSec) => logSession(readingBook.id, startPage, endPage, durationSec)}
+      />
     );
   }
 
@@ -1497,6 +1486,65 @@ function BooksApp() {
           }}
         />
       )}
+    </div>
+  );
+}
+
+function DefaultVoiceSettings({ value, onChange }: { value: string; onChange(uri: string): void }) {
+  const [cached, setCached] = useState<Set<string>>(() => new Set());
+  const [operation, setOperation] = useState<"downloading" | "removing" | null>(null);
+  const [progress, setProgress] = useState(0);
+  const [error, setError] = useState("");
+  const mounted = useRef(false);
+  const id = getNeuralVoiceId(value);
+  const isCached = cached.has(id);
+
+  useEffect(() => {
+    mounted.current = true;
+    let cancelled = false;
+    void listCachedNeuralVoices().then((voices) => { if (!cancelled) setCached(voices); });
+    return () => { mounted.current = false; cancelled = true; };
+  }, []);
+
+  async function updateCache() {
+    setError("");
+    setProgress(0);
+    setOperation(isCached ? "removing" : "downloading");
+    try {
+      if (isCached) await removeCachedNeuralVoice(id);
+      else await downloadNeuralVoice(id, (pct) => { if (mounted.current) setProgress(pct); });
+    } catch (err) {
+      if (mounted.current) setError(err instanceof Error ? err.message : "Could not update the voice cache.");
+    } finally {
+      if (mounted.current) {
+        const voices = await listCachedNeuralVoices();
+        if (mounted.current) {
+          setCached(voices);
+          setOperation(null);
+        }
+      }
+    }
+  }
+
+  return (
+    <div className="wb-default-voice">
+      <label className="wb-field">
+        Default Read Aloud voice
+        <select value={value} disabled={operation !== null} onChange={(e) => { setError(""); onChange(e.target.value); }}>
+          {CURATED_NEURAL_VOICES.map((voice) => (
+            <option key={voice.id} value={toNeuralVoiceURI(voice.id)}>
+              {voice.label}{cached.has(voice.id) ? " ✓ Cached" : ""}
+            </option>
+          ))}
+        </select>
+      </label>
+      <div className="wb-voice-cache-row">
+        {isCached && <span role="status">✓ Cached for offline use</span>}
+        <button type="button" className="wb-pill-btn" disabled={operation !== null} onClick={() => void updateCache()}>
+          {operation === "downloading" ? `Downloading ${progress}%…` : operation === "removing" ? "Removing…" : isCached ? "Remove cache" : "Download voice"}
+        </button>
+      </div>
+      {error && <p className="wb-voice-cache-error" role="alert">{error}</p>}
     </div>
   );
 }
