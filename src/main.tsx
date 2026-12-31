@@ -19,9 +19,12 @@ import {
   listDriveFolderPdfs,
   loadDriveLibrary,
   loadGoogleLoginHint,
+  loadLocalLibrary,
+  migrateLocalLibrary,
   loadSavedSession,
   pickDrivePdfs,
   saveDriveLibrary,
+  saveLocalLibrary,
   signInWithGoogle,
   signOutGoogle,
   silentRefreshGoogleSession,
@@ -35,7 +38,16 @@ import {
   type ReadingSession,
 } from "./gdrive";
 import { EditorialReader } from "./reader";
-import { CURATED_NEURAL_VOICES, DEFAULT_NEURAL_VOICE_URI, listCachedNeuralVoices, toNeuralVoiceURI, VOICE_STORAGE_KEY } from "./tts";
+import {
+  CURATED_NEURAL_VOICES,
+  DEFAULT_NEURAL_VOICE_URI,
+  downloadNeuralVoice,
+  getNeuralVoiceId,
+  listCachedNeuralVoices,
+  removeCachedNeuralVoice,
+  toNeuralVoiceURI,
+  VOICE_STORAGE_KEY,
+} from "./tts";
 import {
   IconBook,
   IconChart,
@@ -134,9 +146,10 @@ function BooksApp() {
   const [folderId, setFolderId] = useState<string | null>(null);
   const [libraryFileId, setLibraryFileId] = useState<string | null>(null);
 
-  const [books, setBooks] = useState<Book[]>([]);
-  const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
-  const [sessions, setSessions] = useState<ReadingSession[]>([]);
+  const [localLibrary] = useState(() => loadLocalLibrary());
+  const [books, setBooks] = useState(localLibrary.books);
+  const [bookmarks, setBookmarks] = useState(localLibrary.bookmarks);
+  const [sessions, setSessions] = useState(localLibrary.sessions);
   const [ignoredDriveIds, setIgnoredDriveIds] = useState<string[]>([]);
   const [covers, setCovers] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(false);
@@ -148,8 +161,8 @@ function BooksApp() {
   const [trackingBookId, setTrackingBookId] = useState<string | null>(null);
   const [showStatsModal, setShowStatsModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
-  const [cachedNeuralVoices, setCachedNeuralVoices] = useState<Set<string>>(() => new Set());
-  const [selectedVoiceURI, setSelectedVoiceURI] = useState(() => {
+  const [readerVoiceURI, setReaderVoiceURI] = useState<string>();
+  const [defaultVoiceURI, setDefaultVoiceURI] = useState(() => {
     try {
       const saved = localStorage.getItem(VOICE_STORAGE_KEY);
       if (saved && CURATED_NEURAL_VOICES.some((voice) => toNeuralVoiceURI(voice.id) === saved)) return saved;
@@ -180,6 +193,7 @@ function BooksApp() {
   libraryFileIdRef.current = libraryFileId;
   const libraryRef = useRef<LibraryData>({ version: 1, books, bookmarks, sessions, ignoredDriveIds });
   libraryRef.current = { version: 1, books, bookmarks, sessions, ignoredDriveIds };
+  const driveLoadingRef = useRef(false);
   const saveChainRef = useRef<Promise<void>>(Promise.resolve());
   const attemptedCoverIdsRef = useRef<Set<string>>(new Set());
 
@@ -190,29 +204,70 @@ function BooksApp() {
   const isIos = typeof navigator !== "undefined" && /iphone|ipad|ipod/i.test(navigator.userAgent);
   const hasClientId = Boolean(getGoogleClientId());
 
+  function restoreLocalShelf() {
+    const local = loadLocalLibrary();
+    const localIds = new Set(local.books.map((book) => book.id));
+    sessionRef.current = null;
+    folderIdRef.current = null;
+    libraryFileIdRef.current = null;
+    attemptedCoverIdsRef.current.clear();
+    setSession(null);
+    setFolderId(null);
+    setLibraryFileId(null);
+    setReadingId(null);
+    setReaderVoiceURI(undefined);
+    setTrackingBookId(null);
+    applyLibrary(local);
+    setCovers({});
+    void loadLocalCovers();
+    return localIds;
+  }
+
+  async function loadLocalCovers() {
+    const cached = await loadAllCachedCovers();
+    if (sessionRef.current) return;
+    const localIds = new Set(libraryRef.current.books.map((book) => book.id));
+    setCovers((prev) => ({
+      ...Object.fromEntries(Object.entries(cached).filter(([id]) => localIds.has(id))),
+      ...prev,
+    }));
+  }
+
   function handleDriveError(err: unknown, fallback: string) {
-    if (err instanceof DriveAuthError) {
-      sessionRef.current = null;
-      setSession(null);
-      void clearAllCachedData();
-      setReadingId(null);
-      setError(err.message);
-      return;
+    if (err instanceof DriveAuthError && sessionRef.current) {
+      const localIds = restoreLocalShelf();
+      void clearAllCachedData(localIds);
     }
     setError(err instanceof Error ? err.message : fallback);
   }
 
-  async function persistLibrary(nextData: LibraryData): Promise<void> {
+  function applyLibrary(nextData: LibraryData) {
     setBooks(nextData.books);
     setBookmarks(nextData.bookmarks);
     setSessions(nextData.sessions);
     setIgnoredDriveIds(nextData.ignoredDriveIds ?? []);
     libraryRef.current = nextData;
+  }
+
+  async function persistLibrary(nextData: LibraryData): Promise<void> {
+    if (!sessionRef.current) {
+      try {
+        saveLocalLibrary(nextData);
+      } catch {
+        const err = new Error("Could not save your local library. Check available browser storage and try again.");
+        setError(err.message);
+        throw err;
+      }
+      applyLibrary(nextData);
+      return;
+    }
+    const account = sessionRef.current.user.email;
+    applyLibrary(nextData);
 
     const task = saveChainRef.current.then(async () => {
       const curSession = sessionRef.current;
       const curFolder = folderIdRef.current;
-      if (!curSession || !curFolder) throw new DriveAuthError();
+      if (!curSession || !curFolder || curSession.user.email !== account) throw new DriveAuthError();
       setSyncing(true);
       try {
         const nextFileId = await saveDriveLibrary(
@@ -232,6 +287,9 @@ function BooksApp() {
   }
 
   async function loadLibrary(activeSession: DriveSession) {
+    if (driveLoadingRef.current) return;
+    driveLoadingRef.current = true;
+    const connecting = !folderIdRef.current;
     setLoading(true);
     setError("");
     try {
@@ -239,10 +297,21 @@ function BooksApp() {
         loadDriveLibrary(activeSession.accessToken),
         loadAllCachedCovers(),
       ]);
-      setFolderId(handle.folderId);
-      folderIdRef.current = handle.folderId;
-      setLibraryFileId(handle.libraryFileId);
-      libraryFileIdRef.current = handle.libraryFileId;
+      let migrationCount = 0;
+      if (connecting) {
+        const merged = await migrateLocalLibrary(handle.data, cachedCovers, {
+          uploadBook: async (book) => {
+            const bytes = await getCachedPdf(book.id);
+            if (!bytes) throw new Error(`The local PDF for "${book.title}" is missing. Replace the PDF and try again.`);
+            return uploadDrivePdf(activeSession.accessToken, handle.folderId, book.fileName, bytes, book.id);
+          },
+          saveLibrary: (data) => saveDriveLibrary(activeSession.accessToken, handle.folderId, handle.libraryFileId, data),
+        });
+        handle.data = merged.data;
+        handle.libraryFileId = merged.libraryFileId ?? handle.libraryFileId;
+        migrationCount = merged.bookCount;
+      }
+      if (sessionRef.current?.user.email !== activeSession.user.email) return;
 
       // Auto-detect any PDFs in the OwlBooks/ Drive folder not yet tracked in library.json.
       let booksList = handle.data.books;
@@ -290,24 +359,18 @@ function BooksApp() {
             handle.libraryFileId,
             nextData,
           );
-          libraryFileIdRef.current = nextFileId;
-          setLibraryFileId(nextFileId);
+          handle.libraryFileId = nextFileId;
         }
       } catch {
         // Non-fatal: still show existing library.json if folder scan fails.
       }
 
-      setBooks(booksList);
-      setBookmarks(handle.data.bookmarks);
-      setSessions(handle.data.sessions);
-      setIgnoredDriveIds(handle.data.ignoredDriveIds ?? []);
-      libraryRef.current = {
-        version: 1,
-        books: booksList,
-        bookmarks: handle.data.bookmarks,
-        sessions: handle.data.sessions,
-        ignoredDriveIds: handle.data.ignoredDriveIds ?? [],
-      };
+      if (sessionRef.current?.user.email !== activeSession.user.email) return;
+      folderIdRef.current = handle.folderId;
+      libraryFileIdRef.current = handle.libraryFileId;
+      setFolderId(handle.folderId);
+      setLibraryFileId(handle.libraryFileId);
+      applyLibrary({ ...handle.data, books: booksList });
 
       // Hydrate covers from Google Drive library.json first so PC & phone show covers immediately.
       const mergedCovers: Record<string, string> = { ...cachedCovers };
@@ -324,7 +387,9 @@ function BooksApp() {
       if (booksList.length > 0 && !selectedSpineId) {
         setSelectedSpineId(booksList[0].id);
       }
-      if (discoveredCount > 0) {
+      if (migrationCount > 0) {
+        setNotice(`Synced ${migrationCount} local ${migrationCount === 1 ? "book" : "books"} to Google Drive`);
+      } else if (discoveredCount > 0) {
         setNotice(
           discoveredCount === 1
             ? "Detected 1 new PDF in your OwlBooks folder"
@@ -332,8 +397,16 @@ function BooksApp() {
         );
       }
     } catch (err) {
-      handleDriveError(err, "Failed to load library from Google Drive");
+      if (connecting) {
+        signOutGoogle(activeSession.accessToken);
+        restoreLocalShelf();
+        const detail = err instanceof Error ? err.message : "Could not load your Google Drive library.";
+        setError(`Could not sync to Google Drive. Your local library is unchanged. ${detail}`);
+      } else {
+        handleDriveError(err, "Failed to load library from Google Drive");
+      }
     } finally {
+      driveLoadingRef.current = false;
       setLoading(false);
     }
   }
@@ -368,23 +441,18 @@ function BooksApp() {
     return () => window.clearTimeout(timer);
   }, [session]);
 
+  useEffect(() => { void loadLocalCovers(); }, []);
+
   const signedIn = session !== null;
   useEffect(() => {
     // Refreshes rotate the token, not the account or the loaded library.
     if (signedIn && sessionRef.current) void loadLibrary(sessionRef.current);
   }, [signedIn]);
 
-  useEffect(() => {
-    if (!showSettingsModal) return;
-    let cancelled = false;
-    void listCachedNeuralVoices().then((cached) => {
-      if (!cancelled) setCachedNeuralVoices(cached);
-    });
-    return () => { cancelled = true; };
-  }, [showSettingsModal]);
-
   async function handleSignIn() {
+    if (signingIn || uploading || sessionRef.current || !hasClientId) return;
     setSigningIn(true);
+    setShowSettingsModal(false);
     setError("");
     try {
       const nextSession = await signInWithGoogle("select_account");
@@ -440,22 +508,12 @@ function BooksApp() {
 
   async function handleSignOut() {
     signOutGoogle(session?.accessToken);
-    attemptedCoverIdsRef.current.clear();
-    sessionRef.current = null;
-    setSession(null);
-    setFolderId(null);
-    setLibraryFileId(null);
-    setBooks([]);
-    setBookmarks([]);
-    setSessions([]);
-    setCovers({});
-    setReadingId(null);
-    setTrackingBookId(null);
+    const localIds = restoreLocalShelf();
     setShowSettingsModal(false);
     setShowAddToast(false);
     setNotice("");
     setError("");
-    await clearAllCachedData();
+    await clearAllCachedData(localIds);
   }
 
   async function pickFromGoogleDrive() {
@@ -468,7 +526,7 @@ function BooksApp() {
     setNotice("");
     try {
       const picked = await pickDrivePdfs(curSession.accessToken, folderIdRef.current);
-      if (picked.length === 0) return;
+      if (picked.length === 0 || sessionRef.current?.user.email !== curSession.user.email) return;
 
       const knownDriveIds = new Set(libraryRef.current.books.map((b) => b.driveFileId));
       const newBooks: Book[] = [];
@@ -525,10 +583,7 @@ function BooksApp() {
   async function addPdfBooks(files: FileList | File[]) {
     const curSession = sessionRef.current;
     const curFolder = folderIdRef.current;
-    if (!curSession || !curFolder) {
-      setError("Sign in to Google Drive first");
-      return;
-    }
+    if (signingIn || (curSession && !curFolder)) return;
     const list = Array.from(files).filter(
       (f) => f.name.toLowerCase().endsWith(".pdf") || f.type === "application/pdf",
     );
@@ -540,10 +595,10 @@ function BooksApp() {
     setNotice("");
     let addedCount = 0;
     try {
-      let nextBooks = [...libraryRef.current.books];
+      const added: Book[] = [];
       for (let i = 0; i < list.length; i++) {
         const file = list[i];
-        const bookId = `book-${crypto.randomUUID().slice(0, 12)}`;
+        const bookId = `${curSession ? "book" : "local"}-${crypto.randomUUID()}`;
         setUploading({ label: `${file.name} (${i + 1}/${list.length})`, pct: 20 });
         const buf = await file.arrayBuffer();
 
@@ -560,9 +615,11 @@ function BooksApp() {
           // Page count & cover can still sync when opened.
         }
 
-        setUploading({ label: `Uploading ${file.name} to Drive…`, pct: 70 });
-        const driveFileId = await uploadDrivePdf(curSession.accessToken, curFolder, file.name, buf);
-        await putCachedPdf(bookId, buf.slice(0));
+        const driveFileId = curSession && curFolder
+          ? await uploadDrivePdf(curSession.accessToken, curFolder, file.name, buf)
+          : "";
+        setUploading({ label: `Saving ${file.name}…`, pct: 70 });
+        await putCachedPdf(bookId, buf, !curSession);
         if (coverDataUrl) {
           await putCachedCover(bookId, coverDataUrl);
           setCovers((prev) => ({ ...prev, [bookId]: coverDataUrl! }));
@@ -588,23 +645,31 @@ function BooksApp() {
           rating: null,
           notes: "",
         };
-        nextBooks = [newBook, ...nextBooks];
+        added.unshift(newBook);
+        if (!curSession) {
+          try {
+            await persistLibrary({ ...libraryRef.current, books: [newBook, ...libraryRef.current.books] });
+          } catch (err) {
+            await deleteCachedBook(bookId);
+            throw err;
+          }
+        }
         addedCount += 1;
       }
 
-      setUploading({ label: "Syncing library.json…", pct: 95 });
-      await persistLibrary({
-        ...libraryRef.current,
-        books: nextBooks,
-      });
-      if (nextBooks[0]) setSelectedSpineId(nextBooks[0].id);
+      if (curSession) {
+        setUploading({ label: "Syncing library.json…", pct: 95 });
+        if (sessionRef.current?.user.email !== curSession.user.email) throw new DriveAuthError();
+        await persistLibrary({ ...libraryRef.current, books: [...added, ...libraryRef.current.books] });
+      }
+      if (added[0]) setSelectedSpineId(added[0].id);
       setNotice(
         addedCount === 1
-          ? `Added "${nextBooks[0].title}" to Google Drive`
-          : `Added ${addedCount} PDFs to Google Drive`,
+          ? `Added "${added[0].title}"${curSession ? " to Google Drive" : " locally"}`
+          : `Added ${addedCount} PDFs${curSession ? " to Google Drive" : " locally"}`,
       );
     } catch (err) {
-      handleDriveError(err, "Could not upload PDF to Google Drive");
+      handleDriveError(err, "Could not add PDF");
     } finally {
       setUploading(null);
     }
@@ -614,7 +679,7 @@ function BooksApp() {
     const curSession = sessionRef.current;
     const curFolder = folderIdRef.current;
     const existing = libraryRef.current.books.find((b) => b.id === bookId);
-    if (!curSession || !curFolder || !existing) return;
+    if (signingIn || (curSession && !curFolder) || !existing) return;
     if (!file.name.toLowerCase().endsWith(".pdf") && file.type !== "application/pdf") {
       setError("Select a PDF file");
       return;
@@ -634,16 +699,12 @@ function BooksApp() {
         await doc.destroy().catch(() => {});
       } catch {}
 
-      setUploading({ label: `Syncing ${file.name} to Drive…`, pct: 75 });
-      const newDriveFileId = await uploadDrivePdf(curSession.accessToken, curFolder, file.name, buf);
-      if (existing.driveFileId) {
-        void deleteDriveFile(curSession.accessToken, existing.driveFileId).catch(() => {});
-      }
-      await putCachedPdf(bookId, buf.slice(0));
-      if (coverDataUrl) {
-        await putCachedCover(bookId, coverDataUrl);
-        setCovers((prev) => ({ ...prev, [bookId]: coverDataUrl! }));
-      }
+      setUploading({ label: `Saving ${file.name}…`, pct: 75 });
+      const newDriveFileId = curSession && curFolder
+        ? await uploadDrivePdf(curSession.accessToken, curFolder, file.name, buf)
+        : "";
+      const previousLocalPdf = curSession ? null : await getCachedPdf(bookId);
+      await putCachedPdf(bookId, buf, !curSession);
       const nextBooks = libraryRef.current.books.map((b) =>
         b.id === bookId
           ? {
@@ -656,10 +717,23 @@ function BooksApp() {
             }
           : b,
       );
-      await persistLibrary({ ...libraryRef.current, books: nextBooks });
+      try {
+        if (curSession && sessionRef.current?.user.email !== curSession.user.email) throw new DriveAuthError();
+        await persistLibrary({ ...libraryRef.current, books: nextBooks });
+      } catch (err) {
+        if (previousLocalPdf) await putCachedPdf(bookId, previousLocalPdf, true);
+        throw err;
+      }
+      if (curSession && existing.driveFileId) {
+        void deleteDriveFile(curSession.accessToken, existing.driveFileId).catch(() => {});
+      }
+      if (coverDataUrl) {
+        await putCachedCover(bookId, coverDataUrl);
+        setCovers((prev) => ({ ...prev, [bookId]: coverDataUrl! }));
+      }
       setNotice(`Replaced PDF with ${file.name}`);
     } catch (err) {
-      handleDriveError(err, "Could not replace PDF in Google Drive");
+      handleDriveError(err, "Could not replace PDF");
     } finally {
       setUploading(null);
     }
@@ -694,7 +768,7 @@ function BooksApp() {
       await persistLibrary({ ...libraryRef.current, books: nextBooks });
       setError("");
     } catch (err) {
-      handleDriveError(err, "Could not save changes to Google Drive");
+      handleDriveError(err, "Could not save changes");
     }
   }
 
@@ -705,13 +779,8 @@ function BooksApp() {
       const curSession = sessionRef.current;
       if (deleteFromDrive && curSession && existing.driveFileId) {
         await deleteDriveFile(curSession.accessToken, existing.driveFileId);
+        if (sessionRef.current?.user.email !== curSession.user.email) throw new DriveAuthError();
       }
-      await deleteCachedBook(bookId);
-      setCovers((prev) => {
-        const next = { ...prev };
-        delete next[bookId];
-        return next;
-      });
       const prevIgnored = libraryRef.current.ignoredDriveIds ?? [];
       const nextIgnored = !deleteFromDrive && existing.driveFileId
         ? Array.from(new Set([...prevIgnored, existing.driveFileId]))
@@ -724,12 +793,18 @@ function BooksApp() {
         ignoredDriveIds: nextIgnored,
       };
       await persistLibrary(nextData);
+      await deleteCachedBook(bookId);
+      setCovers((prev) => {
+        const next = { ...prev };
+        delete next[bookId];
+        return next;
+      });
       if (trackingBookId === bookId) setTrackingBookId(null);
       if (readingId === bookId) setReadingId(null);
       setNotice(
         deleteFromDrive
           ? `Deleted "${existing.title}" from library and Google Drive`
-          : `Removed "${existing.title}" from library (PDF kept in Google Drive)`,
+          : `Removed "${existing.title}" from library${curSession ? " (PDF kept in Google Drive)" : ""}`,
       );
     } catch (err) {
       handleDriveError(err, "Could not remove book");
@@ -740,7 +815,7 @@ function BooksApp() {
     const cached = await getCachedPdf(book.id);
     if (cached) return cached;
     const curSession = sessionRef.current;
-    if (!curSession) throw new DriveAuthError();
+    if (!curSession) throw new Error("This PDF is not available in local storage. Replace the PDF to read it again.");
     if (!book.driveFileId) throw new Error("No Google Drive PDF linked to this book.");
     const bytes = await downloadDrivePdf(curSession.accessToken, book.driveFileId);
     if (sessionRef.current === curSession) await putCachedPdf(book.id, bytes.slice(0));
@@ -809,64 +884,18 @@ function BooksApp() {
   const trackingBook = books.find((b) => b.id === trackingBookId) || null;
   const bookTitleMap = useMemo(() => new Map(books.map((b) => [b.id, b.title])), [books]);
 
-  if (reconnecting && !session) {
-    return <main className="wb-auth-wrap"><p role="status">Reconnecting to Google Drive…</p></main>;
+  if ((reconnecting && !session) || (session && !folderId)) {
+    return <main className="wb-auth-wrap"><p role="status">{session ? "Loading and syncing your library…" : "Reconnecting to Google Drive…"}</p></main>;
   }
 
-  if (!session) {
-    return (
-      <main className="wb-auth-wrap">
-        <section className="wb-auth-card" aria-label="Sign in to OwlBooks">
-          <img src="/icon.svg" alt="OwlBooks" className="wb-auth-icon" />
-          <h1 className="wb-brand-title" style={{ marginBottom: 4 }}>OwlBooks</h1>
-          <p className="wb-auth-sub">
-            A quiet PDF reader and neural Read Aloud library stored in your own Google Drive.
-          </p>
-          <ul className="wb-auth-features">
-            <li>
-              <IconCloud />
-              <span><strong>Your Google Drive:</strong> PDFs and <code>library.json</code> stay inside your private <code>OwlBooks/</code> folder.</span>
-            </li>
-            <li>
-              <IconBook />
-              <span><strong>Book Text and PDF modes:</strong> Reflowable typography with automatic running header and footer removal.</span>
-            </li>
-            <li>
-              <IconHeadphones />
-              <span><strong>On-device Read Aloud:</strong> Local neural voices with gapless Web Audio playback and auto-scroll.</span>
-            </li>
-          </ul>
-
-          {!hasClientId && (
-            <div className="wb-banner wb-banner-error" style={{ textAlign: "left", marginBottom: 16 }}>
-              <span><code>VITE_GOOGLE_CLIENT_ID</code> is not configured in this build</span>
-            </div>
-          )}
-          {error && (
-            <div className="wb-banner wb-banner-error" style={{ textAlign: "left", marginBottom: 16 }}>
-              <span>{error}</span>
-            </div>
-          )}
-
-          <button
-            type="button"
-            className="wb-cta"
-            disabled={signingIn || !hasClientId}
-            onClick={() => void handleSignIn()}
-          >
-            {signingIn ? "Connecting to Google Drive…" : "Sign in with Google Drive"}
-          </button>
-          <p style={{ marginTop: 16, marginBottom: 0, fontSize: "0.82rem", color: "var(--muted)" }}>
-            <a href="/privacy.html" style={{ color: "var(--muted)" }}>Privacy Policy</a>
-            {" · "}
-            <a href="https://github.com/pixca-net/owlbooks" target="_blank" rel="noopener noreferrer" style={{ color: "var(--muted)" }}>
-              GitHub
-            </a>
-          </p>
-        </section>
-      </main>
-    );
-  }
+  const signInDisabled = !hasClientId || signingIn || !!uploading;
+  const signInTitle = hasClientId ? "Sign in to upload local PDFs and sync reading progress" : "Google Drive sign-in is not configured";
+  const signInButton = (label: string) => (
+    <button type="button" className="wb-pill-btn" disabled={signInDisabled} title={signInTitle} onClick={() => void handleSignIn()}>
+      <IconCloud size={15} />
+      <span>{signingIn ? "Connecting…" : label}</span>
+    </button>
+  );
 
   const settingsModal = showSettingsModal && (
     <div className="wb-backdrop" onClick={() => setShowSettingsModal(false)}>
@@ -877,33 +906,28 @@ function BooksApp() {
         </div>
 
         <div className="wb-settings-row">
-          <span className="wb-settings-email" title={session.user.email}>{session.user.email}</span>
-          <button
-            type="button"
-            className="wb-pill-btn"
-            onClick={() => void handleSignOut()}
-          >
-            <IconLogOut size={15} />
-            <span>Sign out</span>
-          </button>
+          {session ? (
+            <>
+              <span className="wb-settings-email" title={session.user.email}>{session.user.email}</span>
+              <button type="button" className="wb-pill-btn" onClick={() => void handleSignOut()}>
+                <IconLogOut size={15} />
+                <span>Sign out</span>
+              </button>
+            </>
+          ) : (
+            <>
+              <span>Local mode · saved in this browser</span>
+              {signInButton("Sign in with Google")}
+            </>
+          )}
         </div>
 
-        <label className="wb-field">
-          Read Aloud voice
-          <select value={selectedVoiceURI} onChange={(e) => {
-            const uri = e.target.value;
-            setSelectedVoiceURI(uri);
-            try { localStorage.setItem(VOICE_STORAGE_KEY, uri); } catch {}
-          }}>
-            {CURATED_NEURAL_VOICES.map((voice) => (
-              <option key={voice.id} value={toNeuralVoiceURI(voice.id)}>
-                {voice.label}{cachedNeuralVoices.has(voice.id) ? " ✓ Cached" : ""}
-              </option>
-            ))}
-          </select>
-        </label>
+        <DefaultVoiceSettings value={defaultVoiceURI} onChange={(uri) => {
+          setDefaultVoiceURI(uri);
+          try { localStorage.setItem(VOICE_STORAGE_KEY, uri); } catch {}
+        }} />
 
-        {!readingBook && <div className="wb-settings-actions">
+        <div className="wb-settings-actions">
           <button
             type="button"
             className="wb-pill-btn wb-tabular"
@@ -915,18 +939,20 @@ function BooksApp() {
             <IconChart size={15} />
             <span>Stats · {stats.streak}d</span>
           </button>
-          <button
-            type="button"
-            className="wb-pill-btn"
-            disabled={loading || syncing}
-            onClick={() => {
-              setShowSettingsModal(false);
-              void loadLibrary(session);
-            }}
-          >
-            <IconRefresh size={15} />
-            <span>{syncing || loading ? "Syncing…" : "Sync"}</span>
-          </button>
+          {session && (
+            <button
+              type="button"
+              className="wb-pill-btn"
+              disabled={loading || syncing}
+              onClick={() => {
+                setShowSettingsModal(false);
+                void loadLibrary(session);
+              }}
+            >
+              <IconRefresh size={15} />
+              <span>{syncing || loading ? "Syncing…" : "Sync"}</span>
+            </button>
+          )}
           <button
             type="button"
             className="wb-pill-btn"
@@ -949,39 +975,37 @@ function BooksApp() {
             <IconDownload size={15} />
             <span>{isStandalone ? "Installed" : "Install App"}</span>
           </button>
-        </div>}
+        </div>
       </div>
     </div>
   );
 
   if (readingBook) {
     return (
-      <>
-        <EditorialReader
-          book={readingBook}
-          bookmarks={bookmarks.filter((bm) => bm.bookId === readingBook.id)}
-          autoSpeak={autoSpeakOnOpen}
-          selectedVoiceURI={selectedVoiceURI}
-          onOpenSettings={() => setShowSettingsModal(true)}
-          onLoadPdf={() => loadPdfBytesForReader(readingBook)}
-          onClose={() => {
-            setReadingId(null);
-            setAutoSpeakOnOpen(false);
-          }}
-          onSavePage={(page) => patchBook(readingBook.id, { currentPage: page })}
-          onSyncTotalPages={(totalPages) => patchBook(readingBook.id, { totalPages })}
-          onCoverExtracted={(url) => {
-            setCovers((prev) => ({ ...prev, [readingBook.id]: url }));
-            if (!readingBook.coverDataUrl) {
-              void patchBook(readingBook.id, { coverDataUrl: url });
-            }
-          }}
-          onAddBookmark={(page, label) => addBookmark(readingBook.id, page, label)}
-          onDeleteBookmark={deleteBookmark}
-          onLogSession={(startPage, endPage, durationSec) => logSession(readingBook.id, startPage, endPage, durationSec)}
-        />
-        {settingsModal}
-      </>
+      <EditorialReader
+        book={readingBook}
+        bookmarks={bookmarks.filter((bm) => bm.bookId === readingBook.id)}
+        autoSpeak={autoSpeakOnOpen}
+        selectedVoiceURI={readerVoiceURI ?? defaultVoiceURI}
+        onSelectVoice={setReaderVoiceURI}
+        onLoadPdf={() => loadPdfBytesForReader(readingBook)}
+        onClose={() => {
+          setReadingId(null);
+          setReaderVoiceURI(undefined);
+          setAutoSpeakOnOpen(false);
+        }}
+        onSavePage={(page) => patchBook(readingBook.id, { currentPage: page })}
+        onSyncTotalPages={(totalPages) => patchBook(readingBook.id, { totalPages })}
+        onCoverExtracted={(url) => {
+          setCovers((prev) => ({ ...prev, [readingBook.id]: url }));
+          if (!readingBook.coverDataUrl) {
+            void patchBook(readingBook.id, { coverDataUrl: url });
+          }
+        }}
+        onAddBookmark={(page, label) => addBookmark(readingBook.id, page, label)}
+        onDeleteBookmark={deleteBookmark}
+        onLogSession={(startPage, endPage, durationSec) => logSession(readingBook.id, startPage, endPage, durationSec)}
+      />
     );
   }
 
@@ -1007,6 +1031,7 @@ function BooksApp() {
           <h1 className="wb-brand-title">OwlBooks</h1>
         </div>
         <div className="wb-top-pills">
+          {!session && signInButton("Sign in")}
           <button
             type="button"
             className="wb-pill-btn wb-pill-btn-crimson"
@@ -1074,7 +1099,7 @@ function BooksApp() {
               </div>
               <div className="wb-hero-stats wb-tabular">
                 <strong>{bookPct(activeBook)}% complete</strong>
-                <span>{activeBook.totalPages ? `${activeBook.totalPages} pages` : "Google Drive PDF"}</span>
+                <span>{activeBook.totalPages ? `${activeBook.totalPages} pages` : session ? "Google Drive PDF" : "Local PDF"}</span>
               </div>
             </div>
           </div>
@@ -1165,7 +1190,9 @@ function BooksApp() {
       ) : books.length === 0 ? (
         <section className="wb-empty-shelf" aria-label="Empty library">
           <h3>Your OwlBooks shelf is empty</h3>
-          <p>Add any PDF to save it to your Google Drive <code>OwlBooks/</code> folder and start reading or listening.</p>
+          <p>{session
+            ? <>Add any PDF to save it to your Google Drive <code>OwlBooks/</code> folder and start reading or listening.</>
+            : "Add any PDF to start reading or listening locally, or sign in to sync with Google Drive."}</p>
           <label className="wb-cta" style={{ display: "inline-flex", width: "auto", padding: "12px 24px", cursor: "pointer" }}>
             <IconPlus size={16} />
             <span>{uploading ? `Uploading ${uploading.pct}%…` : "Add your first PDF"}</span>
@@ -1268,7 +1295,7 @@ function BooksApp() {
                 </div>
                 <div className="wb-hero-info">
                   <div className="wb-kicker wb-tabular">
-                    {selectedBook.totalPages ? `${selectedBook.totalPages} pages` : "Google Drive PDF"} · {bookPct(selectedBook)}%
+                    {selectedBook.totalPages ? `${selectedBook.totalPages} pages` : session ? "Google Drive PDF" : "Local PDF"} · {bookPct(selectedBook)}%
                   </div>
                   <h3 className="wb-hero-title" style={{ textTransform: "none", fontSize: "1.18rem" }}>
                     {selectedBook.title}
@@ -1341,14 +1368,16 @@ function BooksApp() {
               <button
                 type="button"
                 className="wb-pill-btn"
-                disabled={!!uploading}
+                disabled={session ? !!uploading : signInDisabled}
+                title={session ? undefined : signInTitle}
                 onClick={() => {
                   setShowAddToast(false);
-                  void pickFromGoogleDrive();
+                  if (session) void pickFromGoogleDrive();
+                  else void handleSignIn();
                 }}
               >
                 <IconCloud size={15} />
-                <span>Pick from Drive</span>
+                <span>{session ? "Pick from Drive" : "Sign in for Drive"}</span>
               </button>
             </div>
           </div>
@@ -1442,6 +1471,7 @@ function BooksApp() {
       {trackingBook && (
         <TrackBookModal
           book={trackingBook}
+          isDriveBook={Boolean(session && trackingBook.driveFileId)}
           bookmarks={bookmarks.filter((bm) => bm.bookId === trackingBook.id)}
           uploadingPct={uploading ? uploading.pct : null}
           onClose={() => setTrackingBookId(null)}
@@ -1460,8 +1490,68 @@ function BooksApp() {
   );
 }
 
+function DefaultVoiceSettings({ value, onChange }: { value: string; onChange(uri: string): void }) {
+  const [cached, setCached] = useState<Set<string>>(() => new Set());
+  const [operation, setOperation] = useState<"downloading" | "removing" | null>(null);
+  const [progress, setProgress] = useState(0);
+  const [error, setError] = useState("");
+  const mounted = useRef(false);
+  const id = getNeuralVoiceId(value);
+  const isCached = cached.has(id);
+
+  useEffect(() => {
+    mounted.current = true;
+    let cancelled = false;
+    void listCachedNeuralVoices().then((voices) => { if (!cancelled) setCached(voices); });
+    return () => { mounted.current = false; cancelled = true; };
+  }, []);
+
+  async function updateCache() {
+    setError("");
+    setProgress(0);
+    setOperation(isCached ? "removing" : "downloading");
+    try {
+      if (isCached) await removeCachedNeuralVoice(id);
+      else await downloadNeuralVoice(id, (pct) => { if (mounted.current) setProgress(pct); });
+    } catch (err) {
+      if (mounted.current) setError(err instanceof Error ? err.message : "Could not update the voice cache.");
+    } finally {
+      if (mounted.current) {
+        const voices = await listCachedNeuralVoices();
+        if (mounted.current) {
+          setCached(voices);
+          setOperation(null);
+        }
+      }
+    }
+  }
+
+  return (
+    <div className="wb-default-voice">
+      <label className="wb-field">
+        Default Read Aloud voice
+        <select value={value} disabled={operation !== null} onChange={(e) => { setError(""); onChange(e.target.value); }}>
+          {CURATED_NEURAL_VOICES.map((voice) => (
+            <option key={voice.id} value={toNeuralVoiceURI(voice.id)}>
+              {voice.label}{cached.has(voice.id) ? " ✓ Cached" : ""}
+            </option>
+          ))}
+        </select>
+      </label>
+      <div className="wb-voice-cache-row">
+        {isCached && <span role="status">✓ Cached for offline use</span>}
+        <button type="button" className="wb-pill-btn" disabled={operation !== null} onClick={() => void updateCache()}>
+          {operation === "downloading" ? `Downloading ${progress}%…` : operation === "removing" ? "Removing…" : isCached ? "Remove cache" : "Download voice"}
+        </button>
+      </div>
+      {error && <p className="wb-voice-cache-error" role="alert">{error}</p>}
+    </div>
+  );
+}
+
 function TrackBookModal({
   book,
+  isDriveBook,
   bookmarks,
   uploadingPct,
   onClose,
@@ -1472,6 +1562,7 @@ function TrackBookModal({
   onOpenReader,
 }: {
   book: Book;
+  isDriveBook: boolean;
   bookmarks: Bookmark[];
   uploadingPct: number | null;
   onClose(): void;
@@ -1630,16 +1721,17 @@ function TrackBookModal({
         {confirmingDelete && (
           <div className="wb-confirm-box" role="alert">
             <div>
-              Remove <strong>{book.title}</strong> from your OwlBooks library? You can re-add it later via <strong>Pick from Drive</strong>.
+              Remove <strong>{book.title}</strong> from your OwlBooks library?
+              {isDriveBook ? <> You can re-add it later via <strong>Pick from Drive</strong>.</> : " The local PDF and reading history will be removed from this browser."}
             </div>
-            <label className="wb-confirm-check">
+            {isDriveBook && <label className="wb-confirm-check">
               <input
                 type="checkbox"
                 checked={deleteFromDrive}
                 onChange={(e) => setDeleteFromDrive(e.target.checked)}
               />
               <span>Also permanently delete the PDF file from Google Drive</span>
-            </label>
+            </label>}
             <div className="wb-action-row" style={{ marginTop: 0 }}>
               <button
                 type="button"
@@ -1648,13 +1740,13 @@ function TrackBookModal({
                 onClick={async () => {
                   setDeleting(true);
                   try {
-                    await onDeleteBook(deleteFromDrive);
+                    await onDeleteBook(isDriveBook && deleteFromDrive);
                   } finally {
                     setDeleting(false);
                   }
                 }}
               >
-                {deleting ? "Removing…" : deleteFromDrive ? "Delete from library & Drive" : "Remove from library only"}
+                {deleting ? "Removing…" : !isDriveBook ? "Remove local book" : deleteFromDrive ? "Delete from library & Drive" : "Remove from library only"}
               </button>
               <button type="button" className="wb-pill-btn" disabled={deleting} onClick={() => setConfirmingDelete(false)}>
                 Cancel

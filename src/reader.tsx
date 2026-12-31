@@ -15,6 +15,7 @@ import {
   computeLookaheadCount,
   computeLeadScrollSec,
   computeScrollDurationMs,
+  CURATED_NEURAL_VOICES,
   decodeTrimmedAudioBuffer,
   getCachedNeuralBlob,
   getNeuralVoiceId,
@@ -23,6 +24,7 @@ import {
   prefetchNeuralSpeech,
   splitIntoSpeechChunks,
   synthesizeNeuralSpeech,
+  toNeuralVoiceURI,
 } from "./tts";
 import type { Book, Bookmark } from "./gdrive";
 
@@ -46,7 +48,7 @@ export function EditorialReader({
   bookmarks,
   autoSpeak,
   selectedVoiceURI,
-  onOpenSettings,
+  onSelectVoice,
   onLoadPdf,
   onClose,
   onSavePage,
@@ -60,7 +62,7 @@ export function EditorialReader({
   bookmarks: Bookmark[];
   autoSpeak: boolean;
   selectedVoiceURI: string;
-  onOpenSettings(): void;
+  onSelectVoice(uri: string): void;
   onLoadPdf(): Promise<ArrayBuffer>;
   onClose(): void;
   onSavePage(page: number): Promise<void>;
@@ -107,6 +109,8 @@ export function EditorialReader({
   const [sleepRemaining, setSleepRemaining] = useState(0);
   const pausedSegmentRef = useRef<number | null>(null);
   const [activeSegmentIdx, setActiveSegmentIdx] = useState<number | null>(null);
+  const [showVoicePopup, setShowVoicePopup] = useState(false);
+  const voiceDialogRef = useRef<HTMLDialogElement | null>(null);
   const [cachedNeuralVoices, setCachedNeuralVoices] = useState<Set<string>>(() => new Set());
   const [ttsStatus, setTtsStatus] = useState<string>("");
   const [ttsError, setTtsError] = useState<string>("");
@@ -290,15 +294,20 @@ export function EditorialReader({
     return () => window.clearTimeout(timer);
   }, [sleepMinutes]);
 
-  // Inspect OPFS-cached neural voices once the audio bar is opened.
   useEffect(() => {
-    if (!showAudioBar && !speaking) return;
+    const dialog = voiceDialogRef.current;
+    if (showVoicePopup && dialog && !dialog.open) dialog.showModal();
+  }, [showVoicePopup]);
+
+  // Inspect OPFS-cached neural voices when the audio bar or Voice popup opens.
+  useEffect(() => {
+    if (!showAudioBar && !speaking && !showVoicePopup) return;
     let cancelled = false;
     void listCachedNeuralVoices().then((ids) => {
       if (!cancelled) setCachedNeuralVoices(ids);
     });
     return () => { cancelled = true; };
-  }, [showAudioBar, speaking]);
+  }, [showAudioBar, speaking, showVoicePopup]);
 
   // Load PDF from read-through cache or download from Google Drive on demand.
   useEffect(() => {
@@ -1073,7 +1082,7 @@ export function EditorialReader({
                 <button type="button" className="wb-rbtn" onClick={() => setZoom((z) => Math.min(2.4, +(z + 0.2).toFixed(2)))}>+</button>
               </>
             )}
-            <button type="button" className="wb-rbtn" onClick={onOpenSettings} title="Settings" aria-label="Settings">⚙</button>
+            <button type="button" className="wb-rbtn" onClick={() => setShowVoicePopup(true)} title="Voice" aria-label="Voice" aria-haspopup="dialog">⚙</button>
             <button type="button" className="wb-rbtn" onClick={cycleTheme}>{theme}</button>
             <button type="button" className="wb-rbtn" onClick={() => setShowBookmarks((v) => !v)}>★ {bookmarks.length}</button>
             <button type="button" className="wb-rbtn" onClick={() => void toggleFullscreen()}>
@@ -1264,6 +1273,35 @@ export function EditorialReader({
             </div>
           )}
         </div>
+      )}
+
+      {showVoicePopup && (
+        <dialog ref={voiceDialogRef} className="wb-reader-voice-dialog" role="dialog" aria-modal="true" aria-label="Voice"
+          onClose={() => setShowVoicePopup(false)}>
+          <div className="wb-modal-head">
+            <h2 className="wb-modal-title">Voice</h2>
+            <button type="button" className="wb-close-circle" aria-label="Close voice picker"
+              onClick={() => voiceDialogRef.current?.close()}>×</button>
+          </div>
+          <ul className="wb-reader-voice-list">
+            {CURATED_NEURAL_VOICES.map((voice) => {
+              const uri = toNeuralVoiceURI(voice.id);
+              const selected = uri === selectedVoiceURI;
+              return (
+                <li key={voice.id}>
+                  <button type="button" className={`wb-rbtn${selected ? " active" : ""}`} aria-pressed={selected}
+                    onClick={() => {
+                      onSelectVoice(uri);
+                      voiceDialogRef.current?.close();
+                    }}>
+                    <span>{selected && <span aria-hidden="true">✓ </span>}{voice.label}</span>
+                    {cachedNeuralVoices.has(voice.id) && <small>Cached</small>}
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        </dialog>
       )}
 
       {!pdfLoading && !pdfError && (

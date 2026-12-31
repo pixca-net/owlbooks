@@ -42,6 +42,8 @@ type VitsWebModule = {
     callback?: (progress: VitsProgress) => void,
   ): Promise<Blob>;
   stored?(): Promise<string[]>;
+  download?(voiceId: string, callback?: (progress: VitsProgress) => void): Promise<void>;
+  remove?(voiceId: string): Promise<void>;
 };
 
 const MAX_BLOB_CACHE = 64;
@@ -154,17 +156,73 @@ async function loadVitsModule(): Promise<VitsWebModule> {
   return vitsModulePromise;
 }
 
+async function voiceCacheDirectory() {
+  if (typeof navigator === "undefined" || !navigator.storage?.getDirectory) return null;
+  return (await navigator.storage.getDirectory()).getDirectoryHandle("piper", { create: true });
+}
+
+const voiceCacheFiles = (voiceId: string) => [`${voiceId}.onnx`, `${voiceId}.onnx.json`];
+
+async function hasVoiceFiles(directory: FileSystemDirectoryHandle, voiceId: string): Promise<boolean> {
+  const present = await Promise.all(voiceCacheFiles(voiceId).map(async (name) => {
+    try {
+      return (await (await directory.getFileHandle(name)).getFile()).size > 0;
+    } catch {
+      return false;
+    }
+  }));
+  return present.every(Boolean);
+}
+
 export async function listCachedNeuralVoices(): Promise<Set<string>> {
   try {
     const mod = await loadVitsModule();
-    if (typeof mod.stored === "function") {
-      const ids = await mod.stored();
-      return new Set(ids);
-    }
+    const ids = await mod.stored?.() ?? [];
+    const directory = await voiceCacheDirectory();
+    if (!directory) return new Set(ids);
+    const stored = await Promise.all(ids.map(async (id) => await hasVoiceFiles(directory, id) ? id : null));
+    return new Set(stored.filter((id): id is string => id !== null));
   } catch {
-    // Ignore if OPFS is unavailable.
+    return new Set();
   }
-  return new Set();
+}
+
+export async function downloadNeuralVoice(voiceId: string, onProgress?: (pct: number) => void): Promise<void> {
+  const mod = await loadVitsModule();
+  if (!mod.download) throw new Error("Voice downloads are not available.");
+  const directory = await voiceCacheDirectory();
+  let last = 0;
+  onProgress?.(last);
+  await mod.download(voiceId, onProgress ? ({ loaded, total }) => {
+    if (!(total > 0) || !Number.isFinite(loaded)) return;
+    const pct = Math.min(99, Math.round(loaded / total * 100));
+    if (pct > last) onProgress(last = pct);
+  } : undefined);
+  if (directory) {
+    // vits-web 1.0.3 resolves download() without waiting for both OPFS writes.
+    const deadline = Date.now() + 5000;
+    while (!await hasVoiceFiles(directory, voiceId)) {
+      if (Date.now() >= deadline) throw new Error("The voice could not be saved for offline use. Check available browser storage and try again.");
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  } else if (!(await mod.stored?.())?.includes(voiceId)) {
+    throw new Error("Offline voice storage is not available in this browser.");
+  }
+  onProgress?.(100);
+}
+
+export async function removeCachedNeuralVoice(voiceId: string): Promise<void> {
+  const mod = await loadVitsModule();
+  if (!mod.remove) throw new Error("Removing cached voices is not available.");
+  await mod.remove(voiceId);
+  const directory = await voiceCacheDirectory();
+  if (directory) {
+    // The SDK uses FileSystemFileHandle.remove(), which is not available in every OPFS browser.
+    await Promise.all(voiceCacheFiles(voiceId).map(async (name) => {
+      try { await directory.removeEntry(name); }
+      catch (err) { if (!(err instanceof DOMException) || err.name !== "NotFoundError") throw err; }
+    }));
+  }
 }
 
 export function getCachedNeuralBlob(text: string, voiceId: string): Blob | null {

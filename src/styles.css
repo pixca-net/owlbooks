@@ -871,6 +871,28 @@ button, input, select, textarea { font: inherit; color: inherit; }
 }
 .wb-reader.wb-theme-night .wb-dropcap { color: #e2b857; }
 
+.wb-reader-voice-dialog {
+  width: min(22rem, calc(100% - 32px));
+  max-height: min(34rem, calc(100% - 32px));
+  padding: 14px;
+  background: #fcf9f1;
+  color: inherit;
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  box-shadow: 0 18px 44px rgba(42, 31, 22, 0.24);
+}
+.wb-reader-voice-dialog::backdrop { background: rgba(22, 19, 16, 0.42); }
+.wb-theme-sepia .wb-reader-voice-dialog { background: #f2e8d3; }
+.wb-theme-night .wb-reader-voice-dialog { background: #1a1612; border-color: rgba(212, 175, 87, 0.25); }
+.wb-reader-voice-list { display: grid; gap: 5px; list-style: none; margin: 0; padding: 0; }
+.wb-reader-voice-list .wb-rbtn { width: 100%; min-height: 38px; justify-content: space-between; text-align: left; }
+.wb-reader.wb-theme-night .wb-reader-voice-list .wb-rbtn.active { background: var(--crimson); }
+.wb-reader-voice-list small { opacity: 0.87; border: 1px solid currentColor; border-radius: 999px; padding: 2px 6px; }
+.wb-theme-night .wb-reader-voice-dialog .wb-close-circle { background: #25201a; color: inherit; }
+.wb-default-voice { margin: 0 0 14px; }
+.wb-voice-cache-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 0.8rem; }
+.wb-voice-cache-error { margin: 6px 0 0; color: var(--crimson); font-size: 0.8rem; }
+
 /* Keep the last lines reachable when the expanded dock overlays the page. */
 .wb-reader-stage:has(+ .wb-audio-bar:not(.wb-audio-minimized)) .wb-book-page {
   padding-bottom: 108px;

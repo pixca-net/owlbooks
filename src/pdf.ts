@@ -412,17 +412,18 @@ export async function getCachedPdf(bookId: string): Promise<ArrayBuffer | null> 
   }
 }
 
-export async function putCachedPdf(bookId: string, bytes: ArrayBuffer): Promise<void> {
+export async function putCachedPdf(bookId: string, bytes: ArrayBuffer, required = false): Promise<void> {
   try {
     const db = await openCacheDb();
-    await new Promise<void>((resolve) => {
+    await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(PDF_STORE, "readwrite");
-      tx.objectStore(PDF_STORE).put(bytes, bookId);
       tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
+      tx.onabort = () => reject(tx.error);
+      tx.objectStore(PDF_STORE).put(bytes, bookId);
     });
+    db.close();
   } catch {
-    // Ignore storage quota errors; online fetch still works.
+    if (required) throw new Error("Could not save the PDF in this browser. Check available storage and try again.");
   }
 }
 
@@ -493,13 +494,25 @@ export async function loadAllCachedCovers(): Promise<Record<string, string>> {
   }
 }
 
-export async function clearAllCachedData(): Promise<void> {
+export async function clearAllCachedData(preserveBookIds: ReadonlySet<string> = new Set()): Promise<void> {
   try {
     const db = await openCacheDb();
     await new Promise<void>((resolve) => {
       const tx = db.transaction([PDF_STORE, COVER_STORE], "readwrite");
-      tx.objectStore(PDF_STORE).clear();
-      tx.objectStore(COVER_STORE).clear();
+      for (const name of [PDF_STORE, COVER_STORE]) {
+        const store = tx.objectStore(name);
+        if (!preserveBookIds.size) {
+          store.clear();
+          continue;
+        }
+        const cursor = store.openCursor();
+        cursor.onsuccess = () => {
+          const record = cursor.result;
+          if (!record) return;
+          if (!preserveBookIds.has(String(record.primaryKey))) record.delete();
+          record.continue();
+        };
+      }
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
     });

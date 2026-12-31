@@ -97,7 +97,8 @@
         </li>
         <li>
           <strong>Local Browser Cache:</strong> PDFs and extracted cover thumbnails may be cached temporarily in your
-          browser's IndexedDB for fast rendering and are automatically cleared when you click <strong>Sign out</strong>.
+          browser's IndexedDB for fast rendering, and the Drive cache is cleared when you click <strong>Sign out</strong>.
+          You can use OwlBooks without signing in using <code>localStorage</code> and IndexedDB; local library metadata is cleared from <code>localStorage</code> after it syncs successfully to Google Drive.
         </li>
         <li>
           <strong>On-Device Read Aloud:</strong> Neural voice synthesis (Piper VITS ONNX/WASM) runs entirely inside
