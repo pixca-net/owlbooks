@@ -1,8 +1,6 @@
 // In-browser free neural TTS powered by Piper VITS ONNX/WASM (@diffusionstudio/vits-web).
 // Models download once from Hugging Face and cache locally in browser OPFS for offline use.
 
-const VITS_WEB_URL = "https://cdn.jsdelivr.net/npm/@diffusionstudio/vits-web@1.0.3/+esm";
-
 export type NeuralVoiceMeta = {
   id: string;
   label: string;
@@ -137,7 +135,7 @@ function rememberBlob(key: string, blob: Blob) {
 
 async function loadVitsModule(): Promise<VitsWebModule> {
   if (!vitsModulePromise) {
-    vitsModulePromise = (import(/* @vite-ignore */ VITS_WEB_URL) as Promise<VitsWebModule>).catch((err) => {
+    vitsModulePromise = (import("@diffusionstudio/vits-web") as Promise<VitsWebModule>).catch((err) => {
       vitsModulePromise = null;
       throw err;
     });
@@ -153,7 +151,7 @@ export async function listCachedNeuralVoices(): Promise<Set<string>> {
       return new Set(ids);
     }
   } catch {
-    // Ignore if OPFS/CDN unavailable.
+    // Ignore if OPFS is unavailable.
   }
   return new Set();
 }
