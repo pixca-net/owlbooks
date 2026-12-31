@@ -162,6 +162,7 @@ function BooksApp() {
   const libraryRef = useRef<LibraryData>({ version: 1, books, bookmarks, sessions, ignoredDriveIds });
   libraryRef.current = { version: 1, books, bookmarks, sessions, ignoredDriveIds };
   const saveChainRef = useRef<Promise<void>>(Promise.resolve());
+  const attemptedCoverIdsRef = useRef<Set<string>>(new Set());
 
   const isStandalone = typeof window !== "undefined" && (
     window.matchMedia("(display-mode: standalone)").matches
@@ -279,6 +280,13 @@ function BooksApp() {
       setBookmarks(handle.data.bookmarks);
       setSessions(handle.data.sessions);
       setIgnoredDriveIds(handle.data.ignoredDriveIds ?? []);
+      libraryRef.current = {
+        version: 1,
+        books: booksList,
+        bookmarks: handle.data.bookmarks,
+        sessions: handle.data.sessions,
+        ignoredDriveIds: handle.data.ignoredDriveIds ?? [],
+      };
 
       // Hydrate covers from Google Drive library.json first so PC & phone show covers immediately.
       const mergedCovers: Record<string, string> = { ...cachedCovers };
@@ -286,6 +294,11 @@ function BooksApp() {
         if (b.coverDataUrl) mergedCovers[b.id] = b.coverDataUrl;
       }
       setCovers(mergedCovers);
+
+      const missingCovers = booksList.filter((b) => !b.coverDataUrl || b.totalPages === 0);
+      if (missingCovers.length > 0) {
+        void hydrateBookMetadata(missingCovers);
+      }
 
       if (booksList.length > 0 && !selectedSpineId) {
         setSelectedSpineId(booksList[0].id);
@@ -332,8 +345,51 @@ function BooksApp() {
     }
   }
 
+  async function hydrateBookMetadata(targets: Book[]) {
+    for (const book of targets) {
+      const latest = libraryRef.current.books.find((b) => b.id === book.id);
+      if (!latest || (latest.coverDataUrl && latest.totalPages > 0)) continue;
+      if (attemptedCoverIdsRef.current.has(book.id)) continue;
+      const curSession = sessionRef.current;
+      if (!curSession) return;
+
+      attemptedCoverIdsRef.current.add(book.id);
+      try {
+        let bytes = await getCachedPdf(book.id);
+        if (!bytes) {
+          bytes = await downloadDrivePdf(curSession.accessToken, latest.driveFileId);
+          if (!sessionRef.current || !libraryRef.current.books.some((b) => b.id === book.id)) {
+            continue;
+          }
+          await putCachedPdf(book.id, bytes.slice(0));
+        }
+
+        const doc = await openPdfDocument(bytes.slice(0));
+        const exactPages = doc.numPages;
+        const rendered = await renderCoverThumbnail(doc);
+        await doc.destroy().catch(() => {});
+
+        const current = libraryRef.current.books.find((b) => b.id === book.id);
+        if (!sessionRef.current || !current) continue;
+        if (rendered) {
+          await putCachedCover(book.id, rendered);
+          setCovers((prev) => ({ ...prev, [book.id]: rendered }));
+        }
+        const patch: Partial<Pick<Book, "coverDataUrl" | "totalPages">> = {};
+        if (rendered && !current.coverDataUrl) patch.coverDataUrl = rendered;
+        if (exactPages > 0 && current.totalPages === 0) patch.totalPages = exactPages;
+        if (Object.keys(patch).length > 0) {
+          await patchBook(book.id, patch);
+        }
+      } catch {
+        // Non-fatal: cover and page count will still backfill when the book is opened.
+      }
+    }
+  }
+
   async function handleSignOut() {
     signOutGoogle(session?.accessToken);
+    attemptedCoverIdsRef.current.clear();
     await clearAllCachedData();
     setSession(null);
     setFolderId(null);
@@ -397,6 +453,7 @@ function BooksApp() {
         const nextBooks = [...newBooks, ...libraryRef.current.books];
         await persistLibrary({ ...libraryRef.current, books: nextBooks, ignoredDriveIds: nextIgnored });
         if (newBooks[0]) setSelectedSpineId(newBooks[0].id);
+        void hydrateBookMetadata(newBooks);
         const skipNote = skipped > 0 ? ` (${skipped} already in library)` : "";
         setNotice(
           newBooks.length === 1
