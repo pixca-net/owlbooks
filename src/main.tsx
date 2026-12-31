@@ -18,11 +18,14 @@ import {
   getGoogleClientId,
   listDriveFolderPdfs,
   loadDriveLibrary,
+  loadGoogleLoginHint,
   loadSavedSession,
   pickDrivePdfs,
   saveDriveLibrary,
   signInWithGoogle,
   signOutGoogle,
+  silentRefreshGoogleSession,
+  subscribeToGoogleSessionRefresh,
   uploadDrivePdf,
   type Book,
   type Bookmark,
@@ -32,6 +35,7 @@ import {
   type ReadingSession,
 } from "./gdrive";
 import { EditorialReader } from "./reader";
+import { CURATED_NEURAL_VOICES, DEFAULT_NEURAL_VOICE_URI, listCachedNeuralVoices, toNeuralVoiceURI, VOICE_STORAGE_KEY } from "./tts";
 import {
   IconBook,
   IconChart,
@@ -125,6 +129,8 @@ function BookCover({ book, coverUrl, index }: { book: Book; coverUrl?: string; i
 function BooksApp() {
   const [session, setSession] = useState<DriveSession | null>(() => loadSavedSession());
   const [signingIn, setSigningIn] = useState(false);
+  const [reconnectHint] = useState(() => session || !getGoogleClientId() ? undefined : loadGoogleLoginHint());
+  const [reconnecting, setReconnecting] = useState(Boolean(reconnectHint));
   const [folderId, setFolderId] = useState<string | null>(null);
   const [libraryFileId, setLibraryFileId] = useState<string | null>(null);
 
@@ -142,6 +148,14 @@ function BooksApp() {
   const [trackingBookId, setTrackingBookId] = useState<string | null>(null);
   const [showStatsModal, setShowStatsModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [cachedNeuralVoices, setCachedNeuralVoices] = useState<Set<string>>(() => new Set());
+  const [selectedVoiceURI, setSelectedVoiceURI] = useState(() => {
+    try {
+      const saved = localStorage.getItem(VOICE_STORAGE_KEY);
+      if (saved && CURATED_NEURAL_VOICES.some((voice) => toNeuralVoiceURI(voice.id) === saved)) return saved;
+    } catch {}
+    return DEFAULT_NEURAL_VOICE_URI;
+  });
   const [showAddToast, setShowAddToast] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [dailyGoalMin, setDailyGoalMin] = useState<number>(() => {
@@ -333,11 +347,41 @@ function BooksApp() {
     return () => window.removeEventListener("beforeinstallprompt", onInstall);
   }, []);
 
+  useEffect(() => subscribeToGoogleSessionRefresh((next) => {
+    sessionRef.current = next;
+    setSession(next);
+  }), []);
+
   useEffect(() => {
-    if (session) {
-      void loadLibrary(session);
-    }
-  }, [session?.accessToken]);
+    if (!reconnectHint) return;
+    let cancelled = false;
+    void silentRefreshGoogleSession(reconnectHint).finally(() => {
+      if (!cancelled) setReconnecting(false);
+    });
+    return () => { cancelled = true; };
+  }, [reconnectHint]);
+
+  useEffect(() => {
+    if (!session) return;
+    const delay = Math.max(30_000, session.expiresAt - Date.now() - 5 * 60_000);
+    const timer = window.setTimeout(() => { void silentRefreshGoogleSession(); }, delay);
+    return () => window.clearTimeout(timer);
+  }, [session]);
+
+  const signedIn = session !== null;
+  useEffect(() => {
+    // Refreshes rotate the token, not the account or the loaded library.
+    if (signedIn && sessionRef.current) void loadLibrary(sessionRef.current);
+  }, [signedIn]);
+
+  useEffect(() => {
+    if (!showSettingsModal) return;
+    let cancelled = false;
+    void listCachedNeuralVoices().then((cached) => {
+      if (!cancelled) setCachedNeuralVoices(cached);
+    });
+    return () => { cancelled = true; };
+  }, [showSettingsModal]);
 
   async function handleSignIn() {
     setSigningIn(true);
@@ -765,6 +809,10 @@ function BooksApp() {
   const trackingBook = books.find((b) => b.id === trackingBookId) || null;
   const bookTitleMap = useMemo(() => new Map(books.map((b) => [b.id, b.title])), [books]);
 
+  if (reconnecting && !session) {
+    return <main className="wb-auth-wrap"><p role="status">Reconnecting to Google Drive…</p></main>;
+  }
+
   if (!session) {
     return (
       <main className="wb-auth-wrap">
@@ -820,29 +868,120 @@ function BooksApp() {
     );
   }
 
+  const settingsModal = showSettingsModal && (
+    <div className="wb-backdrop" onClick={() => setShowSettingsModal(false)}>
+      <div className="wb-modal" role="dialog" aria-modal="true" aria-label="Settings" onClick={(e) => e.stopPropagation()}>
+        <div className="wb-modal-head">
+          <h2 className="wb-modal-title">Settings</h2>
+          <button type="button" className="wb-close-circle" onClick={() => setShowSettingsModal(false)} aria-label="Close">×</button>
+        </div>
+
+        <div className="wb-settings-row">
+          <span className="wb-settings-email" title={session.user.email}>{session.user.email}</span>
+          <button
+            type="button"
+            className="wb-pill-btn"
+            onClick={() => void handleSignOut()}
+          >
+            <IconLogOut size={15} />
+            <span>Sign out</span>
+          </button>
+        </div>
+
+        <label className="wb-field">
+          Read Aloud voice
+          <select value={selectedVoiceURI} onChange={(e) => {
+            const uri = e.target.value;
+            setSelectedVoiceURI(uri);
+            try { localStorage.setItem(VOICE_STORAGE_KEY, uri); } catch {}
+          }}>
+            {CURATED_NEURAL_VOICES.map((voice) => (
+              <option key={voice.id} value={toNeuralVoiceURI(voice.id)}>
+                {voice.label}{cachedNeuralVoices.has(voice.id) ? " ✓ Cached" : ""}
+              </option>
+            ))}
+          </select>
+        </label>
+
+        {!readingBook && <div className="wb-settings-actions">
+          <button
+            type="button"
+            className="wb-pill-btn wb-tabular"
+            onClick={() => {
+              setShowSettingsModal(false);
+              setShowStatsModal(true);
+            }}
+          >
+            <IconChart size={15} />
+            <span>Stats · {stats.streak}d</span>
+          </button>
+          <button
+            type="button"
+            className="wb-pill-btn"
+            disabled={loading || syncing}
+            onClick={() => {
+              setShowSettingsModal(false);
+              void loadLibrary(session);
+            }}
+          >
+            <IconRefresh size={15} />
+            <span>{syncing || loading ? "Syncing…" : "Sync"}</span>
+          </button>
+          <button
+            type="button"
+            className="wb-pill-btn"
+            disabled={isStandalone}
+            onClick={async () => {
+              if (installPrompt) {
+                await installPrompt.prompt();
+                await installPrompt.userChoice;
+                setInstallPrompt(undefined);
+                setShowSettingsModal(false);
+              } else if (isIos) {
+                setShowIosInstall(true);
+                setShowSettingsModal(false);
+              } else {
+                setNotice("Use your browser menu to install OwlBooks to your device");
+                setShowSettingsModal(false);
+              }
+            }}
+          >
+            <IconDownload size={15} />
+            <span>{isStandalone ? "Installed" : "Install App"}</span>
+          </button>
+        </div>}
+      </div>
+    </div>
+  );
+
   if (readingBook) {
     return (
-      <EditorialReader
-        book={readingBook}
-        bookmarks={bookmarks.filter((bm) => bm.bookId === readingBook.id)}
-        autoSpeak={autoSpeakOnOpen}
-        onLoadPdf={() => loadPdfBytesForReader(readingBook)}
-        onClose={() => {
-          setReadingId(null);
-          setAutoSpeakOnOpen(false);
-        }}
-        onSavePage={(page) => patchBook(readingBook.id, { currentPage: page })}
-        onSyncTotalPages={(totalPages) => patchBook(readingBook.id, { totalPages })}
-        onCoverExtracted={(url) => {
-          setCovers((prev) => ({ ...prev, [readingBook.id]: url }));
-          if (!readingBook.coverDataUrl) {
-            void patchBook(readingBook.id, { coverDataUrl: url });
-          }
-        }}
-        onAddBookmark={(page, label) => addBookmark(readingBook.id, page, label)}
-        onDeleteBookmark={deleteBookmark}
-        onLogSession={(startPage, endPage, durationSec) => logSession(readingBook.id, startPage, endPage, durationSec)}
-      />
+      <>
+        <EditorialReader
+          book={readingBook}
+          bookmarks={bookmarks.filter((bm) => bm.bookId === readingBook.id)}
+          autoSpeak={autoSpeakOnOpen}
+          selectedVoiceURI={selectedVoiceURI}
+          onOpenSettings={() => setShowSettingsModal(true)}
+          onLoadPdf={() => loadPdfBytesForReader(readingBook)}
+          onClose={() => {
+            setReadingId(null);
+            setAutoSpeakOnOpen(false);
+          }}
+          onSavePage={(page) => patchBook(readingBook.id, { currentPage: page })}
+          onSyncTotalPages={(totalPages) => patchBook(readingBook.id, { totalPages })}
+          onCoverExtracted={(url) => {
+            setCovers((prev) => ({ ...prev, [readingBook.id]: url }));
+            if (!readingBook.coverDataUrl) {
+              void patchBook(readingBook.id, { coverDataUrl: url });
+            }
+          }}
+          onAddBookmark={(page, label) => addBookmark(readingBook.id, page, label)}
+          onDeleteBookmark={deleteBookmark}
+          onLogSession={(startPage, endPage, durationSec) => logSession(readingBook.id, startPage, endPage, durationSec)}
+        />
+        {settingsModal}
+      </>
     );
   }
 
@@ -1216,76 +1355,7 @@ function BooksApp() {
         </>
       )}
 
-      {showSettingsModal && (
-        <div className="wb-backdrop" onClick={() => setShowSettingsModal(false)}>
-          <div className="wb-modal" role="dialog" aria-modal="true" aria-label="Settings" onClick={(e) => e.stopPropagation()}>
-            <div className="wb-modal-head">
-              <h2 className="wb-modal-title">Settings</h2>
-              <button type="button" className="wb-close-circle" onClick={() => setShowSettingsModal(false)} aria-label="Close">×</button>
-            </div>
-
-            <div className="wb-settings-row">
-              <span className="wb-settings-email" title={session.user.email}>{session.user.email}</span>
-              <button
-                type="button"
-                className="wb-pill-btn"
-                onClick={() => void handleSignOut()}
-              >
-                <IconLogOut size={15} />
-                <span>Sign out</span>
-              </button>
-            </div>
-
-            <div className="wb-settings-actions">
-              <button
-                type="button"
-                className="wb-pill-btn wb-tabular"
-                onClick={() => {
-                  setShowSettingsModal(false);
-                  setShowStatsModal(true);
-                }}
-              >
-                <IconChart size={15} />
-                <span>Stats · {stats.streak}d</span>
-              </button>
-              <button
-                type="button"
-                className="wb-pill-btn"
-                disabled={loading || syncing}
-                onClick={() => {
-                  setShowSettingsModal(false);
-                  void loadLibrary(session);
-                }}
-              >
-                <IconRefresh size={15} />
-                <span>{syncing || loading ? "Syncing…" : "Sync"}</span>
-              </button>
-              <button
-                type="button"
-                className="wb-pill-btn"
-                disabled={isStandalone}
-                onClick={async () => {
-                  if (installPrompt) {
-                    await installPrompt.prompt();
-                    await installPrompt.userChoice;
-                    setInstallPrompt(undefined);
-                    setShowSettingsModal(false);
-                  } else if (isIos) {
-                    setShowIosInstall(true);
-                    setShowSettingsModal(false);
-                  } else {
-                    setNotice("Use your browser menu to install OwlBooks to your device");
-                    setShowSettingsModal(false);
-                  }
-                }}
-              >
-                <IconDownload size={15} />
-                <span>{isStandalone ? "Installed" : "Install App"}</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {settingsModal}
 
       {showStatsModal && (
         <div className="wb-backdrop" onClick={() => setShowStatsModal(false)}>

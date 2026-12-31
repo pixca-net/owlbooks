@@ -13,6 +13,12 @@ const DRIVE_SCOPES = [
 const FOLDER_NAME = "OwlBooks";
 const LIBRARY_FILE_NAME = "library.json";
 const SESSION_KEY = "owlbooks-gdrive-session";
+const LOGIN_HINT_KEY = "owlbooks-gdrive-hint";
+let sessionGeneration = 0;
+let currentSession: DriveSession | null = null;
+const supersededTokens = new Set<string>();
+let refreshInFlight: Promise<DriveSession | null> | null = null;
+const refreshListeners = new Set<(session: DriveSession) => void>();
 
 export type BookStatus = "unread" | "reading" | "finished";
 
@@ -153,7 +159,25 @@ export function loadSavedSession(): DriveSession | null {
   }
 }
 
+export function loadGoogleLoginHint(): string | undefined {
+  try {
+    return localStorage.getItem(LOGIN_HINT_KEY) || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function saveGoogleLoginHint(email?: string) {
+  try {
+    if (email?.includes("@")) localStorage.setItem(LOGIN_HINT_KEY, email);
+    else localStorage.removeItem(LOGIN_HINT_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 function saveSession(session: DriveSession | null) {
+  currentSession = session;
   try {
     if (session) sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
     else sessionStorage.removeItem(SESSION_KEY);
@@ -177,12 +201,17 @@ async function fetchUserInfo(accessToken: string): Promise<GoogleUser> {
   };
 }
 
-export async function signInWithGoogle(prompt: "" | "consent" | "select_account" = "select_account"): Promise<DriveSession> {
+async function requestGoogleSession(
+  prompt: "" | "consent" | "select_account",
+  hint?: string,
+  signal?: AbortSignal,
+): Promise<DriveSession> {
   const clientId = getGoogleClientId();
   if (!clientId) {
     throw new Error("Missing VITE_GOOGLE_CLIENT_ID. Configure it in Cloudflare Pages/Workers build environment variables.");
   }
   await loadGisScript();
+  signal?.throwIfAborted();
   const oauth2 = window.google?.accounts?.oauth2;
   if (!oauth2) throw new Error("Google Identity Services did not initialize.");
 
@@ -190,6 +219,7 @@ export async function signInWithGoogle(prompt: "" | "consent" | "select_account"
     const client = oauth2.initTokenClient({
       client_id: clientId,
       scope: DRIVE_SCOPES,
+      hint,
       callback: (resp) => {
         if (resp.error) reject(new Error(resp.error_description || resp.error));
         else resolve(resp);
@@ -201,20 +231,73 @@ export async function signInWithGoogle(prompt: "" | "consent" | "select_account"
     client.requestAccessToken({ prompt });
   });
 
+  signal?.throwIfAborted();
   if (!tokenResp.access_token) throw new Error("Google did not return an access token.");
   const expiresInSec = Number(tokenResp.expires_in) || 3500;
+  const expiresAt = Date.now() + expiresInSec * 1000;
   const user = await fetchUserInfo(tokenResp.access_token);
-  const session: DriveSession = {
-    accessToken: tokenResp.access_token,
-    expiresAt: Date.now() + expiresInSec * 1000,
-    user,
-  };
+  return { accessToken: tokenResp.access_token, expiresAt, user };
+}
+
+function invalidateRefreshes() {
+  sessionGeneration += 1;
+  refreshInFlight = null;
+  supersededTokens.clear();
+}
+
+export async function signInWithGoogle(prompt: "" | "consent" | "select_account" = "select_account"): Promise<DriveSession> {
+  invalidateRefreshes();
+  const generation = sessionGeneration;
+  const session = await requestGoogleSession(prompt);
+  if (generation !== sessionGeneration) throw new DriveAuthError();
   saveSession(session);
+  saveGoogleLoginHint(session.user.email);
   return session;
 }
 
+export function subscribeToGoogleSessionRefresh(listener: (session: DriveSession) => void): () => void {
+  refreshListeners.add(listener);
+  return () => { refreshListeners.delete(listener); };
+}
+
+export function silentRefreshGoogleSession(loginHint?: string): Promise<DriveSession | null> {
+  if (refreshInFlight) return refreshInFlight;
+  const previous = currentSession ?? loadSavedSession();
+  const hint = previous?.user.email || loginHint || loadGoogleLoginHint();
+  if (!hint?.includes("@")) return Promise.resolve(null);
+  const generation = sessionGeneration;
+  const controller = new AbortController();
+  // GIS can block popup requests without a user gesture or fail to call back.
+  let timeout: ReturnType<typeof setTimeout>;
+  const deadline = new Promise<null>((resolve) => {
+    timeout = setTimeout(() => {
+      controller.abort();
+      resolve(null);
+    }, 8000);
+  });
+  const refresh = Promise.race([requestGoogleSession("", hint, controller.signal), deadline])
+    .then((session) => {
+      if (!session || generation !== sessionGeneration || session.user.email.toLowerCase() !== hint.toLowerCase()) return null;
+      if (previous && previous.accessToken !== session.accessToken) supersededTokens.add(previous.accessToken);
+      saveSession(session);
+      saveGoogleLoginHint(session.user.email);
+      for (const listener of refreshListeners) listener(session);
+      return session;
+    })
+    .catch(() => null)
+    .finally(() => {
+      clearTimeout(timeout);
+      if (refreshInFlight === refresh) refreshInFlight = null;
+    });
+  refreshInFlight = refresh;
+  return refresh;
+}
+
 export function signOutGoogle(accessToken?: string | null): void {
+  accessToken = (currentSession ?? loadSavedSession())?.accessToken ?? accessToken;
+  invalidateRefreshes();
   saveSession(null);
+  saveGoogleLoginHint();
   if (accessToken) {
     void fetch("https://oauth2.googleapis.com/revoke", {
       method: "POST",
@@ -226,18 +309,31 @@ export function signOutGoogle(accessToken?: string | null): void {
 }
 
 async function driveFetch(token: string, url: string, init?: RequestInit): Promise<Response> {
-  const res = await fetch(url, {
-    ...init,
-    headers: {
-      Authorization: `Bearer ${token}`,
-      ...(init?.headers || {}),
-    },
-  });
-  if (res.status === 401) {
-    saveSession(null);
-    throw new DriveAuthError();
+  const generation = sessionGeneration;
+  const send = (accessToken: string) => {
+    const headers = new Headers(init?.headers);
+    headers.set("Authorization", `Bearer ${accessToken}`);
+    return fetch(url, { ...init, headers });
+  };
+  let latest = currentSession ?? loadSavedSession();
+  if (latest && supersededTokens.has(token)) token = latest.accessToken;
+  const res = await send(token);
+  if (res.status !== 401) return res;
+  if (generation !== sessionGeneration) throw new DriveAuthError();
+
+  latest = currentSession ?? loadSavedSession();
+  const refreshed = latest && latest.accessToken !== token
+    ? (supersededTokens.has(token) ? latest : null)
+    : await silentRefreshGoogleSession();
+  if (generation !== sessionGeneration) throw new DriveAuthError();
+  if (refreshed) {
+    supersededTokens.add(token);
+    const retry = await send(refreshed.accessToken);
+    if (retry.status !== 401) return retry;
   }
-  return res;
+  latest = currentSession ?? loadSavedSession();
+  if (generation === sessionGeneration && latest?.accessToken === (refreshed?.accessToken ?? token)) saveSession(null);
+  throw new DriveAuthError();
 }
 
 function emptyLibrary(): LibraryData {
@@ -431,6 +527,7 @@ declare global {
           initTokenClient(config: {
             client_id: string;
             scope: string;
+            hint?: string;
             callback: (resp: TokenResponse) => void;
             error_callback?: (err: { type?: string; message?: string }) => void;
           }): TokenClient;

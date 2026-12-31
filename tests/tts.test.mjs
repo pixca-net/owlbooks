@@ -1,6 +1,18 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { computeLookaheadCount, splitIntoSpeechChunks } from "../src/tts.ts";
+import * as tts from "../src/tts.ts";
+const { computeLookaheadCount, splitIntoSpeechChunks } = tts;
+
+test("reader scrolling shortens duration and increases lead at higher playback rates", () => {
+  assert.equal(tts.computeScrollDurationMs(0.75), 220);
+  assert.equal(tts.computeScrollDurationMs(1), 220);
+  assert.equal(tts.computeScrollDurationMs(1.5), 147);
+  assert.equal(tts.computeScrollDurationMs(2), 110);
+  assert.equal(tts.computeScrollDurationMs(10), 80);
+  assert.equal(tts.computeLeadScrollSec(1), 0.22);
+  assert.equal(tts.computeLeadScrollSec(2), 0.44);
+  assert.equal(tts.computeLeadScrollSec(10), 0.45);
+});
 
 test("computeLookaheadCount extends preload across short dialogue paragraphs", () => {
   const shortDialogue = Array.from({ length: 15 }, (_, i) => ({ text: `"Line ${i}."` }));

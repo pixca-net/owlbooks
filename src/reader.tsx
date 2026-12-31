@@ -13,17 +13,16 @@ import {
 import {
   clearPrefetchQueue,
   computeLookaheadCount,
-  CURATED_NEURAL_VOICES,
+  computeLeadScrollSec,
+  computeScrollDurationMs,
   decodeTrimmedAudioBuffer,
   getCachedNeuralBlob,
   getNeuralVoiceId,
   getNeuralVoiceLabel,
-  isNeuralVoiceURI,
   listCachedNeuralVoices,
   prefetchNeuralSpeech,
   splitIntoSpeechChunks,
   synthesizeNeuralSpeech,
-  toNeuralVoiceURI,
 } from "./tts";
 import type { Book, Bookmark } from "./gdrive";
 
@@ -37,16 +36,17 @@ type SpeechSegment = {
   text: string;
 };
 
-const VOICE_STORAGE_KEY = "owlbooks-tts-voice";
 const RATE_STORAGE_KEY = "owlbooks-tts-rate";
 const AUTOSCROLL_STORAGE_KEY = "owlbooks-tts-autoscroll";
 const SPEECH_RATES = [0.75, 0.9, 1, 1.15, 1.25, 1.5, 1.75, 2] as const;
-const DEFAULT_NEURAL_VOICE_URI = toNeuralVoiceURI(CURATED_NEURAL_VOICES[0].id);
+const SLEEP_MINUTES = [0, 15, 30, 45, 60];
 
 export function EditorialReader({
   book,
   bookmarks,
   autoSpeak,
+  selectedVoiceURI,
+  onOpenSettings,
   onLoadPdf,
   onClose,
   onSavePage,
@@ -59,6 +59,8 @@ export function EditorialReader({
   book: Book;
   bookmarks: Bookmark[];
   autoSpeak: boolean;
+  selectedVoiceURI: string;
+  onOpenSettings(): void;
   onLoadPdf(): Promise<ArrayBuffer>;
   onClose(): void;
   onSavePage(page: number): Promise<void>;
@@ -100,18 +102,14 @@ export function EditorialReader({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [speaking, setSpeaking] = useState(false);
   const [showAudioBar, setShowAudioBar] = useState(autoSpeak);
+  const [audioMinimized, setAudioMinimized] = useState(false);
+  const [sleepMinutes, setSleepMinutes] = useState(0);
+  const [sleepRemaining, setSleepRemaining] = useState(0);
+  const pausedSegmentRef = useRef<number | null>(null);
   const [activeSegmentIdx, setActiveSegmentIdx] = useState<number | null>(null);
   const [cachedNeuralVoices, setCachedNeuralVoices] = useState<Set<string>>(() => new Set());
   const [ttsStatus, setTtsStatus] = useState<string>("");
   const [ttsError, setTtsError] = useState<string>("");
-  const [selectedVoiceURI, setSelectedVoiceURI] = useState<string>(() => {
-    try {
-      const saved = localStorage.getItem(VOICE_STORAGE_KEY) || "";
-      return isNeuralVoiceURI(saved) ? saved : DEFAULT_NEURAL_VOICE_URI;
-    } catch {
-      return DEFAULT_NEURAL_VOICE_URI;
-    }
-  });
   const [speechRate, setSpeechRate] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem(RATE_STORAGE_KEY));
@@ -142,6 +140,7 @@ export function EditorialReader({
   const scheduledSlotsRef = useRef<ScheduledSlot[]>([]);
   const schedulingIdxSetRef = useRef<Set<number>>(new Set());
   const prefetchedNextPageRef = useRef<number | null>(null);
+  const scrollFrameRef = useRef<number | null>(null);
   const scrollLeadTimerRef = useRef<number | null>(null);
   const hudAutoHideTimerRef = useRef<number | null>(null);
   const statusTimerRef = useRef<number | null>(null);
@@ -160,7 +159,6 @@ export function EditorialReader({
   const cachedNeuralRef = useRef<Set<string>>(cachedNeuralVoices);
   cachedNeuralRef.current = cachedNeuralVoices;
   const selectedVoiceURIRef = useRef(selectedVoiceURI);
-  selectedVoiceURIRef.current = selectedVoiceURI;
   const speechRateRef = useRef(speechRate);
   speechRateRef.current = speechRate;
   const autoScrollRef = useRef(autoScroll);
@@ -239,8 +237,17 @@ export function EditorialReader({
     schedulingIdxSetRef.current.clear();
   };
 
+  const cancelScroll = () => {
+    if (scrollFrameRef.current !== null) {
+      cancelAnimationFrame(scrollFrameRef.current);
+      scrollFrameRef.current = null;
+      lastScrolledTargetRef.current = null;
+    }
+  };
+
   const cleanupAudioElement = () => {
     clearScrollLeadTimer();
+    cancelScroll();
     stopSlot(activeSlotRef.current);
     activeSlotRef.current = null;
   };
@@ -252,7 +259,9 @@ export function EditorialReader({
     clearScrollLeadTimer();
     clearPrefetchQueue();
     lastScrolledTargetRef.current = null;
+    pausedSegmentRef.current = null;
     if (!preserveAutoAdvance) {
+      setSleepMinutes(0);
       continueAfterPageTurnRef.current = false;
       autoSkipCountRef.current = 0;
     }
@@ -263,6 +272,23 @@ export function EditorialReader({
     setActiveSegmentIdx(null);
     activeSegmentIdxRef.current = null;
   };
+
+  useEffect(() => {
+    if (sleepMinutes === 0) return;
+    const deadline = Date.now() + sleepMinutes * 60_000;
+    let timer: number;
+    const update = () => {
+      const left = deadline - Date.now();
+      if (left <= 0) {
+        stopSpeech();
+        return;
+      }
+      setSleepRemaining(Math.ceil(left / 60_000));
+      timer = window.setTimeout(update, left % 60_000 || 60_000);
+    };
+    update();
+    return () => window.clearTimeout(timer);
+  }, [sleepMinutes]);
 
   // Inspect OPFS-cached neural voices once the audio bar is opened.
   useEffect(() => {
@@ -410,7 +436,6 @@ export function EditorialReader({
   }, [pdfDoc, page, effectiveMode, zoom, stageWidth]);
 
   const MAX_SCHEDULED_SLOTS = 3;
-  const SCROLL_LEAD_SEC = 0.25;
 
   function segmentTargetKey(seg: SpeechSegment): string {
     return seg.kind === "chapter" ? "chapter" : `p-${seg.paraIdx ?? ""}`;
@@ -420,13 +445,31 @@ export function EditorialReader({
     if (!autoScrollRef.current) return;
     const targetKey = segmentTargetKey(seg);
     if (!force && lastScrolledTargetRef.current === targetKey) return;
-    lastScrolledTargetRef.current = targetKey;
     const el = seg.kind === "chapter"
       ? chapterHeadRef.current
       : (typeof seg.paraIdx === "number" ? paraRefs.current[seg.paraIdx] : null);
-    if (el) {
-      el.scrollIntoView({ behavior: "smooth", block: "center" });
+    const stage = stageRef.current;
+    if (!el || !stage) return;
+    cancelScroll();
+    lastScrolledTargetRef.current = targetKey;
+    const bounds = el.getBoundingClientRect();
+    const offset = bounds.top + bounds.height / 2 - stage.getBoundingClientRect().top - stage.clientHeight / 2;
+    if (!force && Math.abs(offset) <= stage.clientHeight * 0.28) return;
+    const from = stage.scrollTop;
+    const to = Math.max(0, Math.min(from + offset, stage.scrollHeight - stage.clientHeight));
+    if (from === to) return;
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      stage.scrollTop = to;
+      return;
     }
+    const start = performance.now();
+    const duration = computeScrollDurationMs(speechRateRef.current);
+    const animate = (now: number) => {
+      const progress = Math.min(1, (now - start) / duration);
+      stage.scrollTop = from + (to - from) * (1 - (1 - progress) ** 3);
+      scrollFrameRef.current = progress < 1 ? requestAnimationFrame(animate) : null;
+    };
+    scrollFrameRef.current = requestAnimationFrame(animate);
   }
 
   // Start smooth-scrolling slightly before the next paragraph begins speaking so the eye lands on time.
@@ -438,7 +481,7 @@ export function EditorialReader({
     const nextSeg = segs[slot.idx + 1];
     if (!curSeg || !nextSeg || segmentTargetKey(curSeg) === segmentTargetKey(nextSeg)) return;
     const ctx = getAudioContext();
-    const delayMs = Math.max(0, (slot.endTime - ctx.currentTime - SCROLL_LEAD_SEC) * 1000);
+    const delayMs = Math.max(0, (slot.endTime - ctx.currentTime - computeLeadScrollSec(slot.rate)) * 1000);
     scrollLeadTimerRef.current = window.setTimeout(() => {
       scrollLeadTimerRef.current = null;
       if (speechRunIdRef.current !== runId) return;
@@ -612,7 +655,7 @@ export function EditorialReader({
     }
   }
 
-  function speakSegmentAt(idx: number, rateOverride?: number, voiceURIOverride?: string) {
+  function speakSegmentAt(idx: number) {
     if (typeof window === "undefined") return;
     const segs = speechSegmentsRef.current;
     if (segs.length === 0) {
@@ -639,9 +682,8 @@ export function EditorialReader({
     const ctx = getAudioContext();
 
     const seg = segs[idx];
-    if (rateOverride !== undefined) speechRateRef.current = rateOverride;
-    const voiceURI = voiceURIOverride ?? selectedVoiceURIRef.current;
-    const voiceId = getNeuralVoiceId(isNeuralVoiceURI(voiceURI) ? voiceURI : DEFAULT_NEURAL_VOICE_URI);
+    pausedSegmentRef.current = null;
+    const voiceId = getNeuralVoiceId(selectedVoiceURIRef.current);
     const label = getNeuralVoiceLabel(voiceId);
     const isCached = cachedNeuralRef.current.has(voiceId);
 
@@ -717,7 +759,7 @@ export function EditorialReader({
   function stepParagraph(delta: -1 | 1) {
     const segs = speechSegmentsRef.current;
     if (segs.length === 0) return;
-    const curIdx = activeSegmentIdxRef.current ?? 0;
+    const curIdx = activeSegmentIdxRef.current ?? pausedSegmentRef.current ?? 0;
     const curSeg = segs[curIdx];
     const curKey = curSeg?.kind === "chapter" ? "chapter" : `p-${curSeg?.paraIdx ?? -1}`;
     if (delta > 0) {
@@ -790,12 +832,15 @@ export function EditorialReader({
     }
   }, [autoSpeak, parsed, speechSegments]);
 
+  function pauseSpeech() {
+    const idx = activeSegmentIdxRef.current;
+    stopSpeech();
+    pausedSegmentRef.current = idx;
+  }
+
   function toggleSpeech() {
-    if (typeof window === "undefined") return;
-    // Unlock Web Audio synchronously inside the user tap/click gesture.
-    getAudioContext();
     if (speaking) {
-      stopSpeech();
+      pauseSpeech();
       return;
     }
     if (speechSegmentsRef.current.length === 0) {
@@ -803,26 +848,42 @@ export function EditorialReader({
       setTtsError("No readable text on this page — turn to a text page to listen.");
       return;
     }
-    const startIdx = activeSegmentIdxRef.current !== null && activeSegmentIdxRef.current < speechSegmentsRef.current.length
-      ? activeSegmentIdxRef.current
-      : 0;
-    speakSegmentAt(startIdx);
+    speakSegmentAt(pausedSegmentRef.current ?? 0);
   }
 
-  function handleVoiceChange(uri: string) {
-    const nextUri = isNeuralVoiceURI(uri) ? uri : DEFAULT_NEURAL_VOICE_URI;
-    setSelectedVoiceURI(nextUri);
-    selectedVoiceURIRef.current = nextUri;
+  useEffect(() => {
+    if (selectedVoiceURIRef.current === selectedVoiceURI) return;
+    selectedVoiceURIRef.current = selectedVoiceURI;
     setTtsError("");
-    clearPrefetchQueue();
-    cleanupNextAudio();
-    try {
-      localStorage.setItem(VOICE_STORAGE_KEY, nextUri);
-    } catch {}
-    if (speaking && activeSegmentIdxRef.current !== null) {
-      speakSegmentAt(activeSegmentIdxRef.current, undefined, nextUri);
+    if (speaking && activeSegmentIdxRef.current !== null) speakSegmentAt(activeSegmentIdxRef.current);
+  }, [selectedVoiceURI]);
+
+  const audioBarOpen = !pdfLoading && !pdfError && effectiveMode === "text" && (showAudioBar || speaking);
+  useEffect(() => {
+    if (!audioBarOpen || !navigator.mediaSession) return;
+    const media = navigator.mediaSession;
+    if (typeof MediaMetadata !== "undefined") {
+      media.metadata = new MediaMetadata({ title: book.title, artist: book.author });
     }
-  }
+    media.playbackState = speaking ? "playing" : "paused";
+    const handlers: [MediaSessionAction, MediaSessionActionHandler][] = [
+      ["play", () => { if (!speaking) toggleSpeech(); }],
+      ["pause", () => { if (speaking) pauseSpeech(); }],
+      ["previoustrack", () => stepParagraph(-1)],
+      ["nexttrack", () => stepParagraph(1)],
+      ["stop", () => stopSpeech()],
+    ];
+    for (const [action, handler] of handlers) {
+      try { media.setActionHandler(action, handler); } catch { /* Browser does not support this action. */ }
+    }
+    return () => {
+      for (const [action] of handlers) {
+        try { media.setActionHandler(action, null); } catch { /* Unsupported action. */ }
+      }
+      media.metadata = null;
+      media.playbackState = "none";
+    };
+  }, [audioBarOpen, speaking, book.title, book.author, page, numPages]);
 
   function handleRateChange(nextRate: number) {
     const clamped = Math.max(0.5, Math.min(2.5, Number(nextRate.toFixed(2))));
@@ -879,7 +940,10 @@ export function EditorialReader({
       try {
         localStorage.setItem(AUTOSCROLL_STORAGE_KEY, String(next));
       } catch {}
-      if (next && activeSegmentIdxRef.current !== null) {
+      if (!next) {
+        clearScrollLeadTimer();
+        cancelScroll();
+      } else if (activeSegmentIdxRef.current !== null) {
         const seg = speechSegmentsRef.current[activeSegmentIdxRef.current];
         if (seg) scrollSegmentIntoView(seg, true);
       }
@@ -898,22 +962,34 @@ export function EditorialReader({
 
   useEffect(() => {
     const timer = window.setInterval(() => setElapsedSec((s) => s + 1), 1000);
-    const onKey = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
-      if (e.key === "h" || e.key === "H") setHudVisible((v) => !v);
-      else if (e.key === "ArrowRight" || e.key === "PageDown") jumpToPage(page + 1);
-      else if (e.key === "ArrowLeft" || e.key === "PageUp") jumpToPage(page - 1);
-    };
     const onFs = () => setIsFullscreen(!!document.fullscreenElement);
-    window.addEventListener("keydown", onKey);
     document.addEventListener("fullscreenchange", onFs);
     return () => {
       window.clearInterval(timer);
-      window.removeEventListener("keydown", onKey);
       document.removeEventListener("fullscreenchange", onFs);
     };
-  }, [page, numPages]);
+  }, []);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const target = e.target;
+      if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || (target instanceof HTMLElement && (
+        target.isContentEditable || target.closest("input, select, textarea, [role='dialog']")
+      ))) return;
+      if (e.key === "h" || e.key === "H") setHudVisible((v) => !v);
+      else if (e.key === "ArrowRight" || e.key === "PageDown") jumpToPage(page + 1);
+      else if (e.key === "ArrowLeft" || e.key === "PageUp") jumpToPage(page - 1);
+      else if (audioBarOpen && e.code === "Space" && !(target instanceof Element && target.closest("button, a"))) {
+        e.preventDefault();
+        if (!e.repeat) toggleSpeech();
+      } else if (audioBarOpen && (e.key === "[" || e.key === "]")) {
+        e.preventDefault();
+        if (!e.repeat) stepParagraph(e.key === "[" ? -1 : 1);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [page, numPages, audioBarOpen, speaking]);
 
   async function handleExit() {
     stopSpeech();
@@ -985,7 +1061,7 @@ export function EditorialReader({
                   type="button"
                   className={`wb-rbtn ${showAudioBar ? "active" : ""}`}
                   onClick={() => setShowAudioBar((v) => !v)}
-                  title="Voice & speed settings"
+                  title="Show or hide audio controls"
                 >
                   {speechRate}× ▾
                 </button>
@@ -997,6 +1073,7 @@ export function EditorialReader({
                 <button type="button" className="wb-rbtn" onClick={() => setZoom((z) => Math.min(2.4, +(z + 0.2).toFixed(2)))}>+</button>
               </>
             )}
+            <button type="button" className="wb-rbtn" onClick={onOpenSettings} title="Settings" aria-label="Settings">⚙</button>
             <button type="button" className="wb-rbtn" onClick={cycleTheme}>{theme}</button>
             <button type="button" className="wb-rbtn" onClick={() => setShowBookmarks((v) => !v)}>★ {bookmarks.length}</button>
             <button type="button" className="wb-rbtn" onClick={() => void toggleFullscreen()}>
@@ -1117,7 +1194,7 @@ export function EditorialReader({
                   }}
                   className={`wb-para ${idx === 0 ? "wb-para-first" : ""} ${isSpoken ? "wb-para-speaking" : ""}`}
                   onClick={(e) => {
-                    if (speaking && segIdx !== -1) {
+                    if (hudVisible && speaking && segIdx !== -1) {
                       e.stopPropagation();
                       speakSegmentAt(segIdx);
                     }
@@ -1142,102 +1219,47 @@ export function EditorialReader({
         )}
       </div>
 
-      {!pdfLoading && !pdfError && effectiveMode === "text" && hudVisible && (showAudioBar || speaking) && (
-        <div
-          className="wb-audio-bar"
-          onClick={(e) => e.stopPropagation()}
-          onPointerDown={() => clearHudAutoHide()}
-        >
+      {audioBarOpen && (
+        <div className={`wb-audio-bar${audioMinimized ? " wb-audio-minimized" : ""}`} role="group" aria-label="Read Aloud controls">
           <div className="wb-audio-row">
-            <div className="wb-audio-controls">
-              <button
-                type="button"
-                className="wb-rbtn"
-                onClick={() => stepParagraph(-1)}
-                disabled={speechSegments.length === 0 || (activeSegmentIdx ?? 0) <= 0}
-                title="Previous paragraph"
-              >
-                ⏮
-              </button>
-              <button
-                type="button"
-                className={`wb-rbtn ${speaking ? "active" : ""}`}
-                onClick={toggleSpeech}
-                disabled={speechSegments.length === 0}
-              >
-                {speaking ? "⏹ Stop" : "▶ Play"}
-              </button>
-              <button
-                type="button"
-                className="wb-rbtn"
-                onClick={() => stepParagraph(1)}
-                disabled={speechSegments.length === 0}
-                title="Next paragraph"
-              >
-                ⏭
-              </button>
-            </div>
-
-            <div className="wb-audio-controls">
-              <button
-                type="button"
-                className="wb-rbtn"
-                onClick={() => stepSpeechRate(-1)}
-                disabled={speechRate <= SPEECH_RATES[0]}
-                title="Slower"
-              >
-                −
-              </button>
-              <button
-                type="button"
-                className="wb-rbtn"
-                onClick={() => handleRateChange(1)}
-                title="Reset speed to 1×"
-              >
-                {speechRate}×
-              </button>
-              <button
-                type="button"
-                className="wb-rbtn"
-                onClick={() => stepSpeechRate(1)}
-                disabled={speechRate >= SPEECH_RATES[SPEECH_RATES.length - 1]}
-                title="Faster"
-              >
-                +
-              </button>
-              <button
-                type="button"
-                className={`wb-rbtn ${autoScroll ? "active" : ""}`}
-                onClick={toggleAutoScroll}
-                title="Auto-scroll text to follow audio"
-              >
-                {autoScroll ? "⇣ Follow" : "⇣ Off"}
-              </button>
-              {!speaking && (
-                <button type="button" className="wb-rbtn" onClick={() => setShowAudioBar(false)} title="Hide audio bar">
-                  ×
-                </button>
-              )}
-            </div>
+            {audioMinimized ? (
+              <span className={`wb-audio-dot${speaking ? " active" : ""}`} aria-hidden="true" />
+            ) : (
+              <button type="button" className="wb-rbtn" onClick={() => stepParagraph(-1)}
+                disabled={speechSegments.length === 0 || (activeSegmentIdx ?? pausedSegmentRef.current ?? 0) <= 0}
+                aria-label="Previous paragraph" title="Previous paragraph">⏮</button>
+            )}
+            <button type="button" className={`wb-rbtn ${speaking ? "active" : ""}`} onClick={toggleSpeech}
+              disabled={speechSegments.length === 0}>{speaking ? "⏸ Pause" : "▶ Play"}</button>
+            {!audioMinimized && (
+              <>
+                <button type="button" className="wb-rbtn" onClick={() => stepParagraph(1)}
+                  disabled={speechSegments.length === 0} aria-label="Next paragraph" title="Next paragraph">⏭</button>
+                <button type="button" className="wb-rbtn" onClick={() => stepSpeechRate(-1)}
+                  disabled={speechRate <= SPEECH_RATES[0]} aria-label="Slower" title="Slower">−</button>
+                <button type="button" className="wb-rbtn" onClick={() => handleRateChange(1)}
+                  title="Reset speed to 1×">{speechRate}×</button>
+                <button type="button" className="wb-rbtn" onClick={() => stepSpeechRate(1)}
+                  disabled={speechRate >= SPEECH_RATES[SPEECH_RATES.length - 1]} aria-label="Faster" title="Faster">+</button>
+                <button type="button" className={`wb-rbtn ${autoScroll ? "active" : ""}`} onClick={toggleAutoScroll}
+                  aria-pressed={autoScroll} aria-label="Follow audio" title="Auto-scroll text to follow audio">⇣</button>
+                <button type="button" className={`wb-rbtn ${sleepMinutes ? "active" : ""}`}
+                  onClick={() => setSleepMinutes(SLEEP_MINUTES[(SLEEP_MINUTES.indexOf(sleepMinutes) + 1) % SLEEP_MINUTES.length])}
+                  aria-label={`Sleep timer: ${sleepMinutes ? `${sleepRemaining} minutes left` : "Off"}`}
+                  title="Cycle sleep timer: Off, 15m, 30m, 45m, 60m">{sleepMinutes ? `${sleepRemaining}m` : "🌙"}</button>
+                {!speaking && <button type="button" className="wb-rbtn" onClick={() => {
+                  setShowAudioBar(false);
+                  setSleepMinutes(0);
+                }} aria-label="Hide audio bar" title="Hide audio bar">×</button>}
+              </>
+            )}
+            <button type="button" className="wb-rbtn" onClick={() => setAudioMinimized((v) => !v)}
+              aria-expanded={!audioMinimized} aria-label={audioMinimized ? "Expand audio bar" : "Minimize audio bar"}>
+              {audioMinimized ? "▴" : "▾"}
+            </button>
           </div>
-
-          <div className="wb-audio-voice-row">
-            <label className="wb-audio-label" htmlFor="wb-voice-select">Voice</label>
-            <select
-              id="wb-voice-select"
-              className="wb-voice-select"
-              value={selectedVoiceURI}
-              onChange={(e) => handleVoiceChange(e.target.value)}
-            >
-              {CURATED_NEURAL_VOICES.map((nv) => (
-                <option key={nv.id} value={toNeuralVoiceURI(nv.id)}>
-                  {nv.label}{cachedNeuralVoices.has(nv.id) ? " ✓ Cached" : ""}
-                </option>
-              ))}
-            </select>
-          </div>
-          {(ttsStatus || ttsError) && (
-            <div className={`wb-audio-status ${ttsError ? "wb-audio-error" : ""}`}>
+          {!audioMinimized && (ttsStatus || ttsError) && (
+            <div className={`wb-audio-status ${ttsError ? "wb-audio-error" : ""}`} role="status">
               {ttsError || ttsStatus}
             </div>
           )}
@@ -1279,9 +1301,11 @@ export function EditorialReader({
           </footer>
         ) : (
           <footer className="wb-reader-footer">
-            <span>{minsLeft > 0 ? `${minsLeft} min left` : "Finished"}</span>
-            <span>Page {page} of {totalDisplay || "?"}</span>
-            <span>{pct}%</span>
+            <button type="button" className="wb-reader-footer-trigger" onClick={() => setHudVisible(true)} title="Show reader controls">
+              <span>{minsLeft > 0 ? `${minsLeft} min left` : "Finished"}</span>
+              <span>Page {page} of {totalDisplay || "?"}</span>
+              <span>{pct}%</span>
+            </button>
           </footer>
         )
       )}
