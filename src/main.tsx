@@ -16,6 +16,7 @@ import {
   downloadDrivePdf,
   DriveAuthError,
   getGoogleClientId,
+  listDriveFolderPdfs,
   loadDriveLibrary,
   loadSavedSession,
   saveDriveLibrary,
@@ -217,19 +218,78 @@ function BooksApp() {
       folderIdRef.current = handle.folderId;
       setLibraryFileId(handle.libraryFileId);
       libraryFileIdRef.current = handle.libraryFileId;
-      setBooks(handle.data.books);
+
+      // Auto-detect any PDFs in the OwlBooks/ Drive folder not yet tracked in library.json.
+      let booksList = handle.data.books;
+      let discoveredCount = 0;
+      try {
+        const drivePdfs = await listDriveFolderPdfs(activeSession.accessToken, handle.folderId);
+        const knownDriveIds = new Set(booksList.map((b) => b.driveFileId));
+        const newBooks: Book[] = [];
+        for (const pdf of drivePdfs) {
+          if (knownDriveIds.has(pdf.id)) continue;
+          const bookId = `book-${crypto.randomUUID().slice(0, 12)}`;
+          newBooks.push({
+            id: bookId,
+            title: titleFromFileName(pdf.name),
+            author: "",
+            fileName: pdf.name,
+            fileSize: pdf.size,
+            driveFileId: pdf.id,
+            color: pickBookColor(bookId),
+            status: "unread",
+            currentPage: 0,
+            totalPages: 0,
+            addedAt: pdf.createdTime ? Date.parse(pdf.createdTime) || Date.now() : Date.now(),
+            startedAt: null,
+            finishedAt: null,
+            lastReadAt: null,
+            rating: null,
+            notes: "",
+          });
+        }
+        if (newBooks.length > 0) {
+          discoveredCount = newBooks.length;
+          booksList = [...newBooks, ...booksList];
+          const nextData: LibraryData = {
+            version: 1,
+            books: booksList,
+            bookmarks: handle.data.bookmarks,
+            sessions: handle.data.sessions,
+          };
+          const nextFileId = await saveDriveLibrary(
+            activeSession.accessToken,
+            handle.folderId,
+            handle.libraryFileId,
+            nextData,
+          );
+          libraryFileIdRef.current = nextFileId;
+          setLibraryFileId(nextFileId);
+        }
+      } catch {
+        // Non-fatal: still show existing library.json if folder scan fails.
+      }
+
+      setBooks(booksList);
       setBookmarks(handle.data.bookmarks);
       setSessions(handle.data.sessions);
 
       // Hydrate covers from Google Drive library.json first so PC & phone show covers immediately.
       const mergedCovers: Record<string, string> = { ...cachedCovers };
-      for (const b of handle.data.books) {
+      for (const b of booksList) {
         if (b.coverDataUrl) mergedCovers[b.id] = b.coverDataUrl;
       }
       setCovers(mergedCovers);
 
-      if (handle.data.books.length > 0 && !selectedSpineId) {
-        setSelectedSpineId(handle.data.books[0].id);
+      if (booksList.length > 0 && !selectedSpineId) {
+        setSelectedSpineId(booksList[0].id);
+      }
+      if (discoveredCount > 0) {
+        setNotice(
+          discoveredCount === 1
+            ? "Detected 1 new PDF in your OwlBooks folder"
+            : `Detected ${discoveredCount} new PDFs in your OwlBooks folder`,
+        );
       }
     } catch (err) {
       handleDriveError(err, "Failed to load library from Google Drive");

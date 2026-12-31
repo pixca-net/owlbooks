@@ -80,6 +80,13 @@ export type DriveLibraryHandle = {
   data: LibraryData;
 };
 
+export type DrivePdfFile = {
+  id: string;
+  name: string;
+  size: number;
+  createdTime?: string;
+};
+
 export class DriveAuthError extends Error {
   constructor(message = "Google Drive session expired. Please sign in again.") {
     super(message);
@@ -284,6 +291,26 @@ async function ensureAppFolder(token: string): Promise<string> {
   if (!createRes.ok) throw new Error(`Could not create ${FOLDER_NAME} folder (${createRes.status})`);
   const created = (await createRes.json()) as { id: string };
   return created.id;
+}
+
+export async function listDriveFolderPdfs(token: string, folderId: string): Promise<DrivePdfFile[]> {
+  const q = encodeURIComponent(
+    `'${folderId}' in parents and trashed=false and mimeType='application/pdf'`,
+  );
+  const res = await driveFetch(
+    token,
+    `${DRIVE_API}/files?q=${q}&fields=files(id,name,size,createdTime)&orderBy=createdTime desc&pageSize=100&spaces=drive`,
+  );
+  if (!res.ok) throw new Error(`Could not list PDFs in ${FOLDER_NAME} folder (${res.status})`);
+  const data = (await res.json()) as {
+    files?: Array<{ id: string; name: string; size?: string; createdTime?: string }>;
+  };
+  return (data.files || []).map((f) => ({
+    id: f.id,
+    name: f.name,
+    size: Number(f.size) || 0,
+    createdTime: f.createdTime,
+  }));
 }
 
 export async function loadDriveLibrary(token: string): Promise<DriveLibraryHandle> {
