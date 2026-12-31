@@ -567,6 +567,13 @@ function BooksApp() {
           >
             {signingIn ? "Connecting to Google Drive…" : "Sign in with Google Drive"}
           </button>
+          <p style={{ marginTop: 16, marginBottom: 0, fontSize: "0.82rem", color: "var(--muted)" }}>
+            <a href="/privacy.html" style={{ color: "var(--muted)" }}>Privacy Policy</a>
+            {" · "}
+            <a href="https://github.com/pixca-net/owlbooks" target="_blank" rel="noopener noreferrer" style={{ color: "var(--muted)" }}>
+              GitHub
+            </a>
+          </p>
         </section>
       </main>
     );
